@@ -21,7 +21,10 @@ Reading goes through the official Classroom and Drive APIs. Submitting goes thro
 | `check_browser_login` | Checks, without opening a window, that the browser profile is signed in to the right account |
 | `open_browser_login` | Opens a browser window for a one-time sign-in |
 | `submit_assignment` | Attaches files and turns in an assignment in the background |
+| `submit_batch` | Submits several assignments from one or more courses in a single run |
 | `submission_status` | Result of a background submission |
+| `recent_submissions` | Latest submission runs with their results |
+| `save_course_snapshot` | Saves the whole course as one JSON file: assignments with your submissions, materials, announcements |
 
 A course or assignment can be referred to by ID, by full title, or by a unique part of the title, such as "java" or "Lab 3".
 
@@ -124,11 +127,14 @@ Sign in to your school account in the window that opens, then close it. You type
 | --- | --- |
 | `turn_in` | Attach the files and turn in |
 | `add_files` | Unsubmit an already turned-in work, attach only the missing files and turn it in again. Existing attachments are never removed |
+| `replace_files` | Replace attached files that have the same name as the new ones but different content, then turn in again. Works for DOCX, PDF, ZIP and PPTX |
 | `mark_done` | Mark as done without files |
 
-Without `confirm=true` the server only checks access to the assignment and the files and changes nothing. The server instructions tell the assistant to show you the check result first and to submit only after you agree. Files are passed as absolute paths, up to 20 per assignment.
+Without `confirm=true` the server only checks access to the assignment and the files and changes nothing. The server instructions tell the assistant to show you the check result first and to submit only after you agree. Files are passed as absolute paths, up to 20 per assignment. `submit_batch` takes a list of the same items, checks all of them before uploading anything, and skips work that is already turned in.
 
-The submission runs in a background process, and `submission_status` reports the result. Before uploading, the tool computes a SHA-256 of every file and stops if a file changed after planning. Files that are already attached are matched through the Drive API by name, size and MD5, so an interrupted run can be repeated without duplicates. An attached file with the same name but different content stops the submission with an explanation. A screenshot of the page is saved after every successful submission.
+`replace_files` removes only the exact Drive file recorded when the plan was made (its ID, size and MD5). If that file changed in the meantime, the submission stops. A new file whose name matches nothing in a turned-in work is an error in this mode; use `add_files` for it.
+
+The submission runs in a background thread of the server, and `submission_status` reports the result. The run lives as long as the client session. If the client closes mid-way, the run shows as `INTERRUPTED`, and starting the same submission again continues where it stopped. Before uploading, the tool computes a SHA-256 of every file and stops if a file changed after planning. Files that are already attached are matched through the Drive API by name, size and MD5, so an interrupted run can be repeated without duplicates. An attached file with the same name but different content stops the submission with an explanation. A screenshot of the page is saved after every successful submission.
 
 ### Command line without MCP
 
@@ -165,6 +171,8 @@ Submitting from the command line works through a plan. Describe the work in a ma
       "course": "Course name or ID",
       "assignments": [
         { "title": "Lab 1", "files": ["lab1.docx", "lab1.zip"] },
+        { "title": "Lab 2", "files": ["lab2.docx"], "replaceFiles": true },
+        { "title": "Lab 3", "files": ["lab3-video.mp4"], "addAttachments": true },
         { "title": "Quiz", "files": [], "markAsDone": true }
       ]
     }
@@ -178,6 +186,8 @@ Submitting from the command line works through a plan. Describe the work in a ma
 .\.venv\Scripts\python.exe classroom_export.py start-submit plan.json
 .\.venv\Scripts\python.exe classroom_export.py submit-status RUN_ID
 ```
+
+`replaceFiles`, `addAttachments` and `markAsDone` work like the `replace_files`, `add_files` and `mark_done` modes above; one assignment takes at most one of them. From the command line, `start-submit` runs as a separate process with no window, so it keeps going after the terminal closes. `classroom_read.py course "Course name" --output course.json` saves the same snapshot as `save_course_snapshot`.
 
 ### Configuration
 
@@ -224,7 +234,10 @@ MCP-сервер і консольна утиліта для студентсь�
 | `check_browser_login` | Перевіряє без вікон, чи браузерний профіль увійшов у потрібний акаунт |
 | `open_browser_login` | Відкриває вікно браузера для одноразового входу |
 | `submit_assignment` | Прикріплює файли й здає роботу у фоні |
+| `submit_batch` | Здає кілька завдань з одного чи різних курсів за один запуск |
 | `submission_status` | Результат фонової здачі |
+| `recent_submissions` | Останні запуски здачі та їхні результати |
+| `save_course_snapshot` | Зберігає весь курс в один JSON: завдання з вашими роботами, матеріали, оголошення |
 
 Курс і завдання можна називати за ID, за повною назвою або за унікальним шматком назви: «java», «ПР 3».
 
@@ -327,11 +340,14 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 | --- | --- |
 | `turn_in` | Прикріпити файли й здати |
 | `add_files` | Повернути вже здану роботу, дочепити лише відсутні файли й здати знову. Наявні вкладення не видаляються |
+| `replace_files` | Замінити прикріплені файли з такою самою назвою, але іншим вмістом, і здати знову. Працює для DOCX, PDF, ZIP і PPTX |
 | `mark_done` | Позначити виконаним без файлів |
 
-Без `confirm=true` сервер лише перевіряє доступ до завдання і файли, нічого не змінюючи. Асистенту в інструкціях сервера сказано спершу показати вам результат перевірки і здавати тільки після вашої згоди. Файли передаються абсолютними шляхами, до 20 на завдання.
+Без `confirm=true` сервер лише перевіряє доступ до завдання і файли, нічого не змінюючи. Асистенту в інструкціях сервера сказано спершу показати вам результат перевірки і здавати тільки після вашої згоди. Файли передаються абсолютними шляхами, до 20 на завдання. `submit_batch` приймає список таких самих завдань, перевіряє їх усі до першого завантаження і пропускає вже здані.
 
-Здача виконується у фоновому процесі, а `submission_status` показує результат. Перед завантаженням утиліта рахує SHA-256 кожного файла і зупиняється, якщо файл змінився після планування. Вже прикріплені файли вона звіряє через Drive API за назвою, розміром і MD5, тож перерваний запуск можна повторити без дублікатів. Зданий файл із такою самою назвою, але іншим вмістом, зупиняє здачу з поясненням. Після успішної здачі зберігається знімок сторінки.
+`replace_files` видаляє лише той файл Drive, який зафіксовано під час планування (ID, розмір і MD5). Якщо він за цей час змінився, здача зупиняється. Новий файл, назва якого не збігається з жодним вкладенням у зданій роботі, у цьому режимі вважається помилкою, для нього є `add_files`.
+
+Здача виконується у фоновому потоці сервера, а `submission_status` показує результат. Запуск живе, поки відкрита сесія клієнта. Якщо клієнт закрився посередині, запуск отримає стан `INTERRUPTED`, і повторна здача продовжить з того ж місця. Перед завантаженням утиліта рахує SHA-256 кожного файла і зупиняється, якщо файл змінився після планування. Вже прикріплені файли вона звіряє через Drive API за назвою, розміром і MD5, тож перерваний запуск можна повторити без дублікатів. Зданий файл із такою самою назвою, але іншим вмістом, зупиняє здачу з поясненням. Після успішної здачі зберігається знімок сторінки.
 
 ### Консоль без MCP
 
@@ -368,6 +384,8 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
       "course": "Назва або ID курсу",
       "assignments": [
         { "title": "Практична робота 1", "files": ["ПР1.docx", "ПР1.zip"] },
+        { "title": "Практична робота 2", "files": ["ПР2.docx"], "replaceFiles": true },
+        { "title": "Практична робота 3", "files": ["ПР3-відео.mp4"], "addAttachments": true },
         { "title": "Тест", "files": [], "markAsDone": true }
       ]
     }
@@ -381,6 +399,8 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 .\.venv\Scripts\python.exe classroom_export.py start-submit plan.json
 .\.venv\Scripts\python.exe classroom_export.py submit-status ID_ЗАПУСКУ
 ```
+
+`replaceFiles`, `addAttachments` і `markAsDone` працюють так само, як режими `replace_files`, `add_files` і `mark_done` вище, і для одного завдання можна вказати лише один із них. З консолі `start-submit` запускає окремий процес без вікна, тож здача триває й після закриття термінала. `classroom_read.py course "Назва курсу" --output course.json` зберігає такий самий знімок, як `save_course_snapshot`.
 
 ### Налаштування
 

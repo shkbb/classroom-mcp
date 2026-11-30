@@ -186,6 +186,39 @@ class ClassroomClient:
         return missing
 
 
+REPLACEABLE = {".docx", ".pdf", ".zip", ".pptx"}
+
+
+def planned_replacements(client, submission, files):
+    """Pair each new file with the attached file of the same name whose content differs.
+
+    Only these exact Drive files (ID, size, MD5) may be removed later, and only if they are unchanged.
+    """
+    attached = [item["driveFile"] for item in submission.get("assignmentSubmission", {}).get("attachments", [])
+                if "driveFile" in item]
+    replacements = []
+    for record in files:
+        same_name = [remote for remote in attached if remote.get("title") == record["name"]]
+        if len(same_name) > 1:
+            raise SubmissionError(f"У роботі кілька файлів з назвою {record['name']}; заміну не визначено однозначно.")
+        if not same_name:
+            if submission["state"] in SUBMITTED:
+                raise SubmissionError(f"У зданій роботі немає файла {record['name']} для заміни. "
+                                      "Нові файли додаються режимом addAttachments.")
+            continue
+        if Path(record["name"]).suffix.lower() not in REPLACEABLE:
+            raise SubmissionError(f"Замінювати можна лише DOCX, PDF, ZIP або PPTX: {record['name']}")
+        metadata = exporter.read_json(client.session, f"{exporter.DRIVE}/{same_name[0]['id']}",
+                                      {"fields": "id,name,md5Checksum,size,trashed"})
+        if metadata.get("md5Checksum") == record["md5"] and int(metadata.get("size", -1)) == record["size"]:
+            continue
+        if not metadata.get("md5Checksum"):
+            raise SubmissionError(f"Drive не повернув контрольну суму для {record['name']}.")
+        replacements.append({"id": same_name[0]["id"], "title": same_name[0]["title"],
+                             "md5": metadata["md5Checksum"], "size": int(metadata["size"])})
+    return replacements
+
+
 def prepare_plan(manifest_path, output, client):
     manifest_path = Path(manifest_path).resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
@@ -209,13 +242,19 @@ def prepare_plan(manifest_path, output, client):
             if len(submissions) != 1:
                 raise SubmissionError(f"Не вдалося визначити твою роботу для {mapping['title']}.")
             submission = submissions[0]
-            plan["items"].append({"courseId": course["id"], "course": course["name"],
+            modes = [key for key in ("markAsDone", "addAttachments", "replaceFiles") if mapping.get(key) is True]
+            if len(modes) > 1:
+                raise SubmissionError(f"Для {mapping['title']} можна вказати лише один режим: {', '.join(modes)}.")
+            files = [file_record(manifest_path.parent / name) for name in mapping["files"]]
+            item = {"courseId": course["id"], "course": course["name"],
                 "courseWorkId": work["id"], "submissionId": submission["id"],
                 "title": work["title"], "url": submission.get("alternateLink") or work["alternateLink"],
-                "stateAtPreparation": submission["state"],
-                "files": [file_record(manifest_path.parent / name) for name in mapping["files"]],
+                "stateAtPreparation": submission["state"], "files": files,
                 **({"markAsDone": True} if mapping.get("markAsDone") is True else {}),
-                **({"addAttachments": True} if mapping.get("addAttachments") is True else {})})
+                **({"addAttachments": True} if mapping.get("addAttachments") is True else {})}
+            if mapping.get("replaceFiles") is True:
+                item["replaceAttachments"] = planned_replacements(client, submission, files)
+            plan["items"].append(item)
     # Validate the complete mapping before replacing a previously usable plan.
     with tempfile.TemporaryDirectory() as scratch:
         check = Path(scratch) / "plan.json"
@@ -251,11 +290,7 @@ def browser_executable():
     raise SubmissionError("Потрібен встановлений Chrome або Edge. Шлях можна задати через CLASSROOM_BROWSER.")
 
 
-def login_running(directory):
-    marker = Path(directory) / "browser-login.json"
-    if not marker.exists():
-        return False
-    pid = json.loads(marker.read_text(encoding="utf-8"))["pid"]
+def process_alive(pid):
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -266,21 +301,28 @@ def login_running(directory):
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel.OpenProcess(0x00100000, False, pid)
         if not handle:
-            marker.unlink(missing_ok=True)
             return False
         try:
-            alive = kernel.WaitForSingleObject(handle, 0) == 258
-            if not alive:
-                marker.unlink(missing_ok=True)
-            return alive
+            return kernel.WaitForSingleObject(handle, 0) == 258
         finally:
             kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        marker.unlink(missing_ok=True)
         return False
+    except PermissionError:
+        return True
     return True
+
+
+def login_running(directory):
+    marker = Path(directory) / "browser-login.json"
+    if not marker.exists():
+        return False
+    alive = process_alive(json.loads(marker.read_text(encoding="utf-8"))["pid"])
+    if not alive:
+        marker.unlink(missing_ok=True)
+    return alive
 
 
 @contextlib.contextmanager
@@ -538,7 +580,7 @@ def process_plan(args, client):
     identity = args.job_id or uuid.uuid4().hex
     status_path = job_path(identity)
     status = {"id": identity, "status": "RUNNING", "plan": str(args.plan.resolve()),
-              "checkOnly": args.check_only, "results": []}
+              "checkOnly": args.check_only, "runnerPid": os.getpid(), "results": []}
     atomic_json(status_path, status)
     try:
         with hidden_browser() as context:
@@ -616,6 +658,16 @@ def process_plan(args, client):
     return status
 
 
+def read_job(identity):
+    """Job status; a RUNNING job whose process is gone is reported as INTERRUPTED."""
+    status = json.loads(job_path(identity).read_text(encoding="utf-8"))
+    pid = status.get("runnerPid")
+    if status.get("status") in {"STARTING", "RUNNING"} and pid and not process_alive(pid):
+        status["status"] = "INTERRUPTED"
+        status["error"] = "Процес здачі завершився до кінця плану. Повторний запуск продовжить з того ж місця."
+    return status
+
+
 def start_job(args):
     load_plan(args.plan)
     identity = uuid.uuid4().hex
@@ -689,7 +741,7 @@ def run(args):
             print("READY: навчальний акаунт доступний у прихованому браузері.")
             return 0
         if args.command == "submit-status":
-            print(job_path(args.job_id).read_text(encoding="utf-8"))
+            print(json.dumps(read_job(args.job_id), ensure_ascii=False, indent=2))
             return 0
         if args.command == "start-submit":
             if args.limit is not None and args.limit < 1:

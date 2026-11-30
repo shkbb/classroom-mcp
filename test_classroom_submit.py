@@ -461,5 +461,87 @@ class BrowserIntegrationTests(unittest.TestCase):
                 thread.join(timeout=5)
 
 
+class ReplacementPlanTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def record(self, name, contents=b"new report"):
+        path = self.root / name
+        path.write_bytes(contents)
+        return submit.file_record(path)
+
+    @staticmethod
+    def submission(state, *titles):
+        return {"state": state, "assignmentSubmission": {"attachments": [
+            {"driveFile": {"id": f"id{index}", "title": title}} for index, title in enumerate(titles)]}}
+
+    def replacements(self, submission, files, remote_md5="0" * 32):
+        metadata = {"md5Checksum": remote_md5, "size": 10}
+        with patch.object(submit.exporter, "read_json", return_value=metadata):
+            return submit.planned_replacements(Mock(session=object()), submission, files)
+
+    def test_changed_report_with_same_name_is_replaced(self):
+        result = self.replacements(self.submission("TURNED_IN", "report.docx", "code.zip"), [self.record("report.docx")])
+        self.assertEqual(result, [{"id": "id0", "title": "report.docx", "md5": "0" * 32, "size": 10}])
+
+    def test_identical_file_is_left_alone(self):
+        record = self.record("report.docx")
+        metadata = {"md5Checksum": record["md5"], "size": record["size"]}
+        with patch.object(submit.exporter, "read_json", return_value=metadata):
+            result = submit.planned_replacements(Mock(session=object()), self.submission("TURNED_IN", "report.docx"), [record])
+        self.assertEqual(result, [])
+
+    def test_new_name_in_turned_in_work_needs_add_mode(self):
+        with self.assertRaisesRegex(submit.SubmissionError, "addAttachments"):
+            self.replacements(self.submission("TURNED_IN", "old.docx"), [self.record("report.docx")])
+
+    def test_new_name_in_draft_is_simply_uploaded(self):
+        self.assertEqual(self.replacements(self.submission("CREATED"), [self.record("report.docx")]), [])
+
+    def test_only_document_and_archive_types_are_replaced(self):
+        with self.assertRaisesRegex(submit.SubmissionError, "DOCX"):
+            self.replacements(self.submission("TURNED_IN", "notes.txt"), [self.record("notes.txt")])
+
+    def test_plan_with_replacements_passes_validation(self):
+        record = self.record("report.docx")
+        work = {"id": "w1", "title": "ПР 1", "workType": "ASSIGNMENT", "alternateLink": "https://classroom.google.com/c/a/1"}
+        mine = dict(self.submission("TURNED_IN", "report.docx"), id="s1",
+                    alternateLink="https://classroom.google.com/c/a/1/s")
+
+        def pages(session, url, key, **filters):
+            return iter({"courses": [{"id": "c1", "name": "Курс"}], "courseWork": [work],
+                         "studentSubmissions": [mine]}[key])
+
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"account": "student@example.com", "courses": [{"course": "c1", "assignments": [
+            {"title": "ПР 1", "files": ["report.docx"], "replaceFiles": True}]}]}), encoding="utf-8")
+        with patch.object(submit.exporter, "pages", side_effect=pages), \
+                patch.object(submit.exporter, "read_json", return_value={"md5Checksum": "f" * 32, "size": 3}):
+            plan = submit.prepare_plan(manifest, self.root / "plan.json", Mock(session=object()))
+        self.assertEqual(plan["items"][0]["replaceAttachments"][0]["id"], "id0")
+        self.assertNotIn("replaceFiles", plan["items"][0])
+        self.assertEqual(plan["items"][0]["files"], [record])
+
+    def test_two_modes_for_one_assignment_are_rejected(self):
+        self.record("report.docx")
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"account": "student@example.com", "courses": [{"course": "c1", "assignments": [
+            {"title": "ПР 1", "files": ["report.docx"], "replaceFiles": True, "addAttachments": True}]}]}),
+            encoding="utf-8")
+        work = {"id": "w1", "title": "ПР 1", "workType": "ASSIGNMENT", "alternateLink": "https://classroom.google.com/c/a/1"}
+
+        def pages(session, url, key, **filters):
+            return iter({"courses": [{"id": "c1", "name": "Курс"}], "courseWork": [work],
+                         "studentSubmissions": [{"id": "s1", "state": "TURNED_IN"}]}[key])
+
+        with patch.object(submit.exporter, "pages", side_effect=pages), \
+                self.assertRaisesRegex(submit.SubmissionError, "один режим"):
+            submit.prepare_plan(manifest, self.root / "plan.json", Mock(session=object()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

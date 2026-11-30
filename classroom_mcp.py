@@ -10,6 +10,8 @@ import functools
 import json
 import os
 import sys
+import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +22,7 @@ from google.auth.exceptions import GoogleAuthError
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 from requests import RequestException
 
 import classroom_export as exporter
@@ -283,73 +286,211 @@ def open_browser_login() -> dict:
             "next": "Користувач входить у вікні та закриває його, потім check_browser_login."}
 
 
-@server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
-                                         idempotent_hint=True, open_world_hint=True))
-@tool_errors
-def submit_assignment(course: str, assignment: str, files: list[str],
-                      mode: Literal["turn_in", "add_files", "mark_done"] = "turn_in",
-                      confirm: bool = False, account: str | None = None) -> dict:
-    """Attach local files to an assignment and turn it in, in a background headless browser.
+Mode = Literal["turn_in", "add_files", "replace_files", "mark_done"]
+MODE_FLAGS = {"add_files": "addAttachments", "replace_files": "replaceFiles", "mark_done": "markAsDone"}
 
-    files: absolute paths, 1-20 files (empty for mark_done).
-    mode: turn_in = attach and turn in; add_files = return an already turned-in work, add only the
-    missing files and turn it in again (nothing is removed); mark_done = turn in without files.
-    confirm=false only checks access and files. Use confirm=true only after the user agrees.
-    Returns a job ID; poll submission_status for the result.
-    """
-    account = account_for(account)
+
+class SubmissionItem(BaseModel):
+    """One assignment in a batch submission."""
+    course: str = Field(description="Course ID, title or a unique part of the title.")
+    assignment: str = Field(description="Assignment ID, title or a unique part of the title.")
+    files: list[str] = Field(default_factory=list, description="Absolute file paths, 1-20 (none for mark_done).")
+    mode: Mode = "turn_in"
+
+
+def checked_paths(files, mode):
     paths = [Path(item) for item in files]
     if mode == "mark_done" and paths:
         raise ToolError("Для mark_done список files має бути порожнім.")
     if mode != "mark_done" and not 1 <= len(paths) <= 20:
-        raise ToolError("Потрібно від 1 до 20 файлів.")
+        raise ToolError("Потрібно від 1 до 20 файлів на завдання.")
     for path in paths:
         if not path.is_absolute():
             raise ToolError(f"Потрібен абсолютний шлях: {path}")
         if not path.is_file():
             raise ToolError(f"Файл не знайдено: {path}")
+    return [str(path.resolve()) for path in paths]
+
+
+def run_job(plan_path, identity, check_only):
+    try:
+        credentials = exporter.authorize(exporter.DEFAULT_CREDENTIALS, False, interactive=False)
+        with exporter.open_session(credentials) as session:
+            submitter.process_plan(SimpleNamespace(plan=plan_path, job_id=identity, check_only=check_only, limit=None),
+                                   submitter.ClassroomClient(session))
+    except Exception as error:
+        # process_plan records its own failures; this covers errors before it starts.
+        status = json.loads(submitter.job_path(identity).read_text(encoding="utf-8"))
+        if status.get("status") in {"STARTING", "RUNNING"}:
+            auth = isinstance(error, (exporter.AuthenticationRequired, submitter.LoginRequired))
+            status.update(status="AUTH_REQUIRED" if auth else "FAILED",
+                          error=str(error).splitlines()[0][:500] if str(error) else type(error).__name__)
+            submitter.atomic_json(submitter.job_path(identity), status)
+
+
+def start_in_thread(plan_path, check_only):
+    """Run the plan inside the server process.
+
+    MCP clients on Windows put the server in a job object that kills child processes, so a
+    separate background process would not survive. The job lives as long as the client session;
+    an interrupted job is reported as INTERRUPTED and can simply be started again.
+    """
+    identity = uuid.uuid4().hex
+    submitter.atomic_json(submitter.job_path(identity), {
+        "id": identity, "status": "STARTING", "plan": str(plan_path), "checkOnly": check_only,
+        "runnerPid": os.getpid(), "results": []})
+    threading.Thread(target=run_job, args=(plan_path, identity, check_only),
+                     name=f"submission-{identity}", daemon=True).start()
+    return identity
+
+
+def plan_and_start(items, confirm, account):
+    """Resolve every item through the API, write one plan and start one background job."""
+    account = account_for(account)
+    if not items:
+        raise ToolError("Список завдань порожній.")
+    prepared = [(item, checked_paths(item.files, item.mode)) for item in items]
     with api_session() as session:
-        selected = find_course(session, course)
-        works = list(exporter.pages(session, f"{course_url(selected)}/courseWork", "courseWork",
-                                    courseWorkStates="PUBLISHED"))
-        work = resolve(works, assignment, "завдання", key="title")
+        courses = list(exporter.pages(session, exporter.CLASSROOM, "courses"))
+        batches, works_by_course, seen = {}, {}, set()
+        for item, paths in prepared:
+            selected = resolve(courses, item.course, "курс")
+            if selected["id"] not in works_by_course:
+                works_by_course[selected["id"]] = list(exporter.pages(
+                    session, f"{course_url(selected)}/courseWork", "courseWork", courseWorkStates="PUBLISHED"))
+            work = resolve(works_by_course[selected["id"]], item.assignment, "завдання", key="title")
+            if (selected["id"], work["id"]) in seen:
+                raise ToolError(f"Завдання повторюється у списку: {work['title']}")
+            seen.add((selected["id"], work["id"]))
+            mapping = {"title": work["title"], "files": paths}
+            if item.mode in MODE_FLAGS:
+                mapping[MODE_FLAGS[item.mode]] = True
+            batches.setdefault(selected["id"], {"course": selected["id"], "assignments": []})["assignments"].append(mapping)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         plans = submitter.state_directory() / "plans"
         manifest = plans / f"{stamp}-manifest.json"
-        mapping = {"title": work["title"], "files": [str(path.resolve()) for path in paths]}
-        if mode == "mark_done":
-            mapping["markAsDone"] = True
-        elif mode == "add_files":
-            mapping["addAttachments"] = True
-        submitter.atomic_json(manifest, {"account": account,
-                                         "courses": [{"course": selected["id"], "assignments": [mapping]}]})
+        submitter.atomic_json(manifest, {"account": account, "courses": list(batches.values())})
         plan_path = plans / f"{stamp}-plan.json"
         plan = submitter.prepare_plan(manifest, plan_path, submitter.ClassroomClient(session))
-    job = submitter.start_job(SimpleNamespace(plan=plan_path, credentials=exporter.DEFAULT_CREDENTIALS,
-                                              check_only=not confirm, limit=None))
-    item = plan["items"][0]
-    return {"jobId": job["id"], "action": "SUBMIT" if confirm else "CHECK_ONLY",
-            "course": item["course"], "assignment": item["title"], "stateBefore": item["stateAtPreparation"],
-            "files": [record["name"] for record in item["files"]],
+    job = start_in_thread(plan_path, check_only=not confirm)
+    return {"jobId": job, "action": "SUBMIT" if confirm else "CHECK_ONLY",
+            "items": [{"course": entry["course"], "assignment": entry["title"],
+                       "stateBefore": entry["stateAtPreparation"],
+                       "files": [record["name"] for record in entry["files"]],
+                       "replaces": [old["title"] for old in entry.get("replaceAttachments", [])]}
+                      for entry in plan["items"]],
             "next": "Викличте submission_status з цим jobId через 10-30 секунд."}
+
+
+SUBMIT = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True)
+
+
+@server.tool(annotations=SUBMIT)
+@tool_errors
+def submit_assignment(course: str, assignment: str, files: list[str], mode: Mode = "turn_in",
+                      confirm: bool = False, account: str | None = None) -> dict:
+    """Attach local files to an assignment and turn it in, in a background headless browser.
+
+    files: absolute paths, 1-20 files (empty for mark_done).
+    mode: turn_in = attach and turn in; add_files = unsubmit a turned-in work, add only the missing
+    files and turn it in again (nothing is removed); replace_files = remove the attached files that
+    have the same names as the new ones but different content, attach the new versions and turn in
+    again (DOCX, PDF, ZIP, PPTX only); mark_done = turn in without files.
+    confirm=false only checks access and files. Use confirm=true only after the user agrees.
+    Returns a job ID; poll submission_status for the result.
+    """
+    return plan_and_start([SubmissionItem(course=course, assignment=assignment, files=files, mode=mode)],
+                          confirm, account)
+
+
+@server.tool(annotations=SUBMIT)
+@tool_errors
+def submit_batch(items: list[SubmissionItem], confirm: bool = False, account: str | None = None) -> dict:
+    """Submit several assignments, possibly from different courses, in one background job.
+
+    Every item has the same fields and modes as submit_assignment. All assignments and files are
+    checked before anything is uploaded; already turned-in work is skipped. confirm=false only checks.
+    """
+    return plan_and_start(items, confirm, account)
 
 
 @server.tool(annotations=READ)
 @tool_errors
 def submission_status(job_id: str) -> dict:
-    """Status of a background submission job: STARTING, RUNNING, COMPLETE, FAILED or AUTH_REQUIRED.
+    """Status of a background submission job: STARTING, RUNNING, COMPLETE, FAILED, AUTH_REQUIRED or
+    INTERRUPTED (the process stopped mid-way; starting the same submission again continues safely).
 
     Each result is READY (check passed), TURNED_IN or ALREADY_SUBMITTED.
     """
     path = submitter.job_path(job_id)
     if not path.exists():
         raise ToolError("Такого запуску немає.")
-    status = json.loads(path.read_text(encoding="utf-8"))
+    status = submitter.read_job(job_id)
     if status.get("status") == "FAILED":
         log = path.with_suffix(".log")
         if log.exists():
             status["logTail"] = log.read_text(encoding="utf-8", errors="replace")[-2000:]
     return status
+
+
+@server.tool(annotations=READ)
+@tool_errors
+def recent_submissions(limit: int = 10) -> list[dict]:
+    """Latest background submission jobs, newest first, with their status and results."""
+    jobs = submitter.state_directory() / "jobs"
+    paths = sorted((path for path in jobs.glob("*.json") if len(path.stem) == 32),
+                   key=lambda path: path.stat().st_mtime, reverse=True) if jobs.is_dir() else []
+    result = []
+    for path in paths[:max(1, limit)]:
+        try:
+            status = submitter.read_job(path.stem)
+        except (OSError, ValueError, submitter.SubmissionError):
+            continue
+        result.append({"jobId": status.get("id", path.stem), "status": status.get("status"),
+                       "checkOnly": status.get("checkOnly"), "error": status.get("error"),
+                       "updated": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+                       "results": [{key: entry.get(key) for key in ("course", "title", "status")}
+                                   for entry in status.get("results", [])]})
+    return result
+
+
+@server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+@tool_errors
+def save_course_snapshot(course: str, output_file: str) -> dict:
+    """Save everything about a course as one JSON file, without downloading attachments.
+
+    The file holds the course, topics, all published assignments with the student's own submission,
+    course materials and announcements. Useful for audits across many assignments.
+    output_file must be an absolute path to a .json file.
+    """
+    target = Path(output_file)
+    if not target.is_absolute() or target.suffix.lower() != ".json":
+        raise ToolError("output_file має бути абсолютним шляхом до файла .json.")
+    with api_session() as session:
+        selected = find_course(session, course)
+        base = course_url(selected)
+        submissions = my_submissions(session, selected)
+        works = list(exporter.pages(session, f"{base}/courseWork", "courseWork", courseWorkStates="PUBLISHED"))
+        for work in works:
+            work["mySubmission"] = submissions.get(work["id"])
+        snapshot = {
+            "capturedAt": datetime.now(timezone.utc).isoformat(),
+            "course": selected,
+            "topics": list(exporter.pages(session, f"{base}/topics", "topic")),
+            "courseWork": works,
+            "courseWorkMaterials": list(exporter.pages(session, f"{base}/courseWorkMaterials", "courseWorkMaterial",
+                                                       courseWorkMaterialStates="PUBLISHED")),
+        }
+        snapshot["announcements"], snapshot["announcementExport"] = read_announcements(
+            session, selected["id"], os.environ.get("CLASSROOM_ACCOUNT"))
+    submitter.atomic_json(target, snapshot)
+    states = {}
+    for work in works:
+        state = (work["mySubmission"] or {}).get("state", "NONE")
+        states[state] = states.get(state, 0) + 1
+    return {"file": str(target), "course": selected["name"], "assignments": len(works),
+            "submissionStates": states, "materials": len(snapshot["courseWorkMaterials"]),
+            "announcements": len(snapshot["announcements"])}
 
 
 def main():

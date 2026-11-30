@@ -48,11 +48,16 @@ def main():
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding='utf-8')
             return 0
+        works = list(exporter.pages(session,f'{exporter.CLASSROOM}/{cid}/courseWork',
+            'courseWork',courseWorkStates='PUBLISHED'))
+        mine = {row['courseWorkId']:row for row in exporter.pages(session,
+            f'{exporter.CLASSROOM}/{cid}/courseWork/-/studentSubmissions','studentSubmissions',userId='me')}
+        for work in works:
+            work['mySubmission'] = mine.get(work['id'])
         result = {
             'course':selected,
             'topics':list(exporter.pages(session,f'{exporter.CLASSROOM}/{cid}/topics','topic')),
-            'courseWork':list(exporter.pages(session,f'{exporter.CLASSROOM}/{cid}/courseWork',
-                'courseWork',courseWorkStates='PUBLISHED')),
+            'courseWork':works,
             'courseWorkMaterials':list(exporter.pages(session,f'{exporter.CLASSROOM}/{cid}/courseWorkMaterials',
                 'courseWorkMaterial',courseWorkMaterialStates='PUBLISHED')),
         }
