@@ -1,10 +1,217 @@
 # classroom-mcp
 
+[English](#english) | [Українська](#українська)
+
+## English
+
+An MCP server and command-line tool for a student's Google Classroom account. Connect it to Claude, Cursor or any other MCP client, and the assistant can see your courses, assignments with due dates and grades, and teacher announcements. It can also download a whole course with its files and turn in your work.
+
+Reading goes through the official Classroom and Drive APIs. Submitting goes through a headless browser, because the Classroom API only lets the Cloud project that created an assignment modify a student's submission, and assignments are created by teachers.
+
+### Tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_courses` | Your courses with their IDs |
+| `list_assignments` | Assignments of a course with due date, your submission state and grade. Filters: `pending`, `turned_in`, `graded` |
+| `get_assignment` | Full assignment text, the teacher's attachments and your attached files |
+| `list_course_materials` | Course materials: lectures, guides, links |
+| `list_announcements` | Latest posts in the course stream |
+| `export_course` | Downloads the whole course to a folder. Google Docs, Sheets, Slides and Drawings are saved as DOCX, XLSX, PPTX and PDF |
+| `check_browser_login` | Checks, without opening a window, that the browser profile is signed in to the right account |
+| `open_browser_login` | Opens a browser window for a one-time sign-in |
+| `submit_assignment` | Attaches files and turns in an assignment in the background |
+| `submission_status` | Result of a background submission |
+
+A course or assignment can be referred to by ID, by full title, or by a unique part of the title, such as "java" or "Lab 3".
+
+### Before you install
+
+The server acts as your account, so every user creates their own Google Cloud project. It is free and takes about ten minutes. This repository ships no keys.
+
+Some universities block third-party apps for their accounts. Google then shows `admin_policy_enforced`, and nothing works without the administrator's approval.
+
+Submitting clicks buttons in the Classroom web interface the way you would. Buttons are found by their Ukrainian, English or Russian labels. If Google changes the interface, this part will need an update. Google's terms discourage automating its interface, so use submission at your own discretion and only for your own work. Reading and exporting through the API are not affected.
+
+### Installation
+
+You need Python 3.10 or newer. Chrome or Edge is needed for submitting and for reading announcements where the university has closed API access to them.
+
+```powershell
+git clone https://github.com/shkbb/classroom-mcp.git
+cd classroom-mcp
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+On macOS and Linux use `python3` instead of `py` and `.venv/bin/python` instead of `.\.venv\Scripts\python.exe`.
+
+### Google Cloud project
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create a new project with any name.
+2. Enable the [Google Classroom API](https://console.cloud.google.com/apis/library/classroom.googleapis.com) and the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) in it.
+3. Go to [Google Auth Platform](https://console.cloud.google.com/auth/overview) and click Get started. Choose External as the audience. If your school account belongs to a university domain you can choose Internal, but only when the project was created in that same domain.
+4. Under Audience, keep the Testing status and add your school address to Test users.
+5. Under Data Access, click Add or remove scopes and add the scopes from the table below.
+6. Under Clients, click Create client, choose Desktop app and download the JSON. Save it in the repository folder as `credentials.json`, or point the `CLASSROOM_CREDENTIALS` variable at it.
+
+| Scope | Used for |
+| --- | --- |
+| `https://www.googleapis.com/auth/classroom.courses.readonly` | Course list |
+| `https://www.googleapis.com/auth/classroom.topics.readonly` | Topic names |
+| `https://www.googleapis.com/auth/classroom.coursework.me.readonly` | Assignments, your submissions and grades |
+| `https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly` | Course materials |
+| `https://www.googleapis.com/auth/classroom.announcements.readonly` | Announcements |
+| `https://www.googleapis.com/auth/drive.readonly` | Downloading attachments and checking files you already attached |
+
+All scopes are read-only. The server cannot change anything in Classroom through the API.
+
+In Testing mode Google issues a refresh token that lasts about 7 days. After that the server asks you to sign in again. To avoid this, switch the project to In production. A personal app does not have to go through Google verification: sign-in shows an "unverified app" warning, which you can skip because the app is yours.
+
+### First sign-in
+
+Run this once in a terminal:
+
+```powershell
+.\.venv\Scripts\python.exe classroom_export.py list
+```
+
+A browser opens with the Google sign-in. Pick your school account and grant the permissions. The command then prints your courses, and the token is stored outside the repository, in `%LOCALAPPDATA%\ClassroomExporter` on Windows or `~/.local/share/ClassroomExporter` on macOS and Linux. The server itself never opens a sign-in window. When the token expires, it tells you which command to run.
+
+To switch to another account:
+
+```powershell
+.\.venv\Scripts\python.exe classroom_export.py --login-again list
+```
+
+### Connecting a client
+
+Claude Code (use your own absolute paths):
+
+```powershell
+claude mcp add classroom --env CLASSROOM_ACCOUNT=student@university.edu -- C:\path\classroom-mcp\.venv\Scripts\python.exe C:\path\classroom-mcp\classroom_mcp.py
+```
+
+Claude Desktop, Cursor and other clients with a JSON config:
+
+```json
+{
+  "mcpServers": {
+    "classroom": {
+      "command": "C:\\path\\classroom-mcp\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\path\\classroom-mcp\\classroom_mcp.py"],
+      "env": { "CLASSROOM_ACCOUNT": "student@university.edu" }
+    }
+  }
+}
+```
+
+Restart the client and ask something like "which Java assignments haven't I turned in yet?".
+
+### Submitting work
+
+For submissions the server uses its own browser profile, separate from your everyday Chrome. Sign in to it once: ask the assistant to call `open_browser_login`, or run
+
+```powershell
+.\.venv\Scripts\python.exe classroom_export.py browser-login
+```
+
+Sign in to your school account in the window that opens, then close it. You type the password yourself; the server never sees it. After that the browser runs without windows.
+
+`submit_assignment` has three modes:
+
+| Mode | What happens |
+| --- | --- |
+| `turn_in` | Attach the files and turn in |
+| `add_files` | Unsubmit an already turned-in work, attach only the missing files and turn it in again. Existing attachments are never removed |
+| `mark_done` | Mark as done without files |
+
+Without `confirm=true` the server only checks access to the assignment and the files and changes nothing. The server instructions tell the assistant to show you the check result first and to submit only after you agree. Files are passed as absolute paths, up to 20 per assignment.
+
+The submission runs in a background process, and `submission_status` reports the result. Before uploading, the tool computes a SHA-256 of every file and stops if a file changed after planning. Files that are already attached are matched through the Drive API by name, size and MD5, so an interrupted run can be repeated without duplicates. An attached file with the same name but different content stops the submission with an explanation. A screenshot of the page is saved after every successful submission.
+
+### Command line without MCP
+
+Everything is also available from a terminal.
+
+```powershell
+.\.venv\Scripts\python.exe classroom_export.py list
+.\.venv\Scripts\python.exe classroom_export.py export "Course name or ID" --output D:\exports
+.\.venv\Scripts\python.exe classroom_read.py announcements "Course name"
+```
+
+Export layout:
+
+```text
+Course name/
+├── Topic name/
+│   └── Assignment title/
+│       ├── readme.txt
+│       └── Lecture 1.pptx
+├── Без теми/
+├── Оголошення/
+└── export-warnings.txt
+```
+
+`Без теми` holds posts without a topic and `Оголошення` holds announcements; the tool's own folder and message names are in Ukrainian. Links, YouTube videos and Google Forms are saved as `.txt` files with the URL. If a file cannot be downloaded or Drive cannot convert it (Google Docs export is limited to 10 MB), the tool keeps the link and writes the reason to `export-warnings.txt`.
+
+Submitting from the command line works through a plan. Describe the work in a manifest first; file paths are relative to the manifest's folder:
+
+```json
+{
+  "account": "student@university.edu",
+  "courses": [
+    {
+      "course": "Course name or ID",
+      "assignments": [
+        { "title": "Lab 1", "files": ["lab1.docx", "lab1.zip"] },
+        { "title": "Quiz", "files": [], "markAsDone": true }
+      ]
+    }
+  ]
+}
+```
+
+```powershell
+.\.venv\Scripts\python.exe classroom_export.py prepare-submit manifest.json --output plan.json
+.\.venv\Scripts\python.exe classroom_export.py start-submit plan.json --check-only
+.\.venv\Scripts\python.exe classroom_export.py start-submit plan.json
+.\.venv\Scripts\python.exe classroom_export.py submit-status RUN_ID
+```
+
+### Configuration
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `CLASSROOM_CREDENTIALS` | `credentials.json` in the repository folder | OAuth client file |
+| `CLASSROOM_ACCOUNT` | none | School address for submitting and for reading the stream through the browser |
+| `CLASSROOM_EXPORT_DIR` | `~/classroom-exports` | Where courses are exported |
+| `CLASSROOM_DATA_DIR` | `%LOCALAPPDATA%\ClassroomExporter` or `~/.local/share/ClassroomExporter` | Token, browser profile, submission logs |
+| `CLASSROOM_BROWSER` | detected Chrome or Edge | Browser path |
+
+`credentials.json`, the token and the browser profile give access to your account. Do not commit them or send them to anyone. `.gitignore` already excludes `credentials.json`, and everything else lives outside the repository.
+
+If the university blocks the announcements scope and the API returns 403, `list_announcements` reads the course stream through the browser profile. That requires signing in with `browser-login`.
+
+### Tests
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m unittest -v
+```
+
+The submission tests drive a real headless Chrome against a local page, so Chrome or Edge must be installed.
+
+### License
+
+MIT, see [LICENSE](LICENSE).
+
+## Українська
+
 MCP-сервер і консольна утиліта для студентського акаунта Google Classroom. Підключається до Claude, Cursor або іншого MCP-клієнта, після чого асистент бачить ваші курси, завдання з дедлайнами й оцінками, оголошення викладачів, може вивантажити курс разом із файлами на диск і здати роботу.
 
 Читання працює через офіційні Classroom API і Drive API. Здача робіт іде через прихований браузер: Classroom API дозволяє змінювати роботу студента лише тому Cloud-проєкту, який створив завдання, а завдання створює викладач.
 
-## Що вміє сервер
+### Що вміє сервер
 
 | Інструмент | Що робить |
 | --- | --- |
@@ -21,7 +228,7 @@ MCP-сервер і консольна утиліта для студентсь�
 
 Курс і завдання можна називати за ID, за повною назвою або за унікальним шматком назви: «java», «ПР 3».
 
-## Перед тим як ставити
+### Перед тим як ставити
 
 Сервер працює від імені вашого акаунта, тому кожен користувач створює власний проєкт у Google Cloud. Це безкоштовно і займає хвилин десять. Ключі з цього репозиторію ніхто не отримує, бо їх тут немає.
 
@@ -29,7 +236,7 @@ MCP-сервер і консольна утиліта для студентсь�
 
 Здача натискає кнопки в інтерфейсі Classroom, як це робили б ви. Кнопки шукаються за текстом українською, англійською та російською. Якщо Google змінить інтерфейс, цю частину доведеться оновлювати. Правила Google не схвалюють автоматизацію їхнього інтерфейсу, тому користуйтеся здачею на власний розсуд і лише для власних робіт. Читання й експорт через API цього не стосуються.
 
-## Встановлення
+### Встановлення
 
 Потрібен Python 3.10 або новіший. Chrome чи Edge знадобиться для здачі робіт і для читання оголошень там, де університет закрив до них доступ через API.
 
@@ -42,7 +249,7 @@ py -m venv .venv
 
 На macOS і Linux замість `py` пишіть `python3`, а замість `.\.venv\Scripts\python.exe` пишіть `.venv/bin/python`.
 
-## Проєкт у Google Cloud
+### Проєкт у Google Cloud
 
 1. Відкрийте [Google Cloud Console](https://console.cloud.google.com/) і створіть новий проєкт. Назва будь-яка.
 2. Увімкніть у ньому [Google Classroom API](https://console.cloud.google.com/apis/library/classroom.googleapis.com) і [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com).
@@ -64,7 +271,7 @@ py -m venv .venv
 
 У режимі Testing Google видає токен приблизно на 7 днів. Коли він закінчиться, сервер попросить увійти знову. Щоб цього не було, проєкт треба перевести в режим In production. Для особистого користування підтверджувати застосунок у Google не обов'язково: при вході з'явиться попередження про неперевірений застосунок, і його можна пропустити, бо застосунок ваш.
 
-## Перший вхід
+### Перший вхід
 
 Один раз виконайте в терміналі:
 
@@ -80,7 +287,7 @@ py -m venv .venv
 .\.venv\Scripts\python.exe classroom_export.py --login-again list
 ```
 
-## Підключення до клієнта
+### Підключення до клієнта
 
 Claude Code (шляхи підставте свої, абсолютні):
 
@@ -104,7 +311,7 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 
 Після перезапуску клієнта спитайте щось на кшталт «які завдання з Java я ще не здав?».
 
-## Здача робіт
+### Здача робіт
 
 Для здачі сервер використовує окремий профіль браузера, не ваш звичайний Chrome. У нього треба один раз увійти. Попросіть асистента викликати `open_browser_login` або запустіть самі:
 
@@ -126,7 +333,7 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 
 Здача виконується у фоновому процесі, а `submission_status` показує результат. Перед завантаженням утиліта рахує SHA-256 кожного файла і зупиняється, якщо файл змінився після планування. Вже прикріплені файли вона звіряє через Drive API за назвою, розміром і MD5, тож перерваний запуск можна повторити без дублікатів. Зданий файл із такою самою назвою, але іншим вмістом, зупиняє здачу з поясненням. Після успішної здачі зберігається знімок сторінки.
 
-## Консоль без MCP
+### Консоль без MCP
 
 Усе те саме доступне з терміналу.
 
@@ -175,7 +382,7 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 .\.venv\Scripts\python.exe classroom_export.py submit-status ID_ЗАПУСКУ
 ```
 
-## Налаштування
+### Налаштування
 
 | Змінна | Значення за замовчуванням | Що задає |
 | --- | --- | --- |
@@ -189,7 +396,7 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 
 Якщо університет блокує дозвіл на оголошення і API повертає 403, `list_announcements` читає стрічку курсу через браузерний профіль. Для цього потрібен вхід через `browser-login`.
 
-## Тести
+### Тести
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m unittest -v
@@ -197,6 +404,6 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 
 Тести здачі запускають справжній Chrome без вікна на локальній сторінці, тому Chrome або Edge має бути встановлений.
 
-## Ліцензія
+### Ліцензія
 
 MIT, див. [LICENSE](LICENSE).
