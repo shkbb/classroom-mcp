@@ -1,0 +1,465 @@
+import argparse
+import contextlib
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import classroom_export as exporter
+import classroom_submit as submit
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.file = self.root / "Звіт.docx"
+        self.file.write_bytes(b"local test document")
+        self.item = {"courseId": "1", "courseWorkId": "2", "submissionId": "3",
+            "course": "Test course", "title": "Test assignment",
+            "url": "https://classroom.google.com/c/one/a/two/details",
+            "files": [submit.file_record(self.file)]}
+        self.plan = {"schemaVersion": 1, "account": "student@example.com", "items": [self.item]}
+        self.path = self.root / "plan.json"
+        submit.atomic_json(self.path, self.plan)
+
+    def save(self):
+        submit.atomic_json(self.path, self.plan)
+
+    def test_valid_plan(self):
+        self.assertEqual(submit.load_plan(self.path), self.plan)
+
+    def test_empty_files_require_explicit_mark_as_done(self):
+        self.item["files"] = []
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+        self.item["markAsDone"] = True
+        self.save()
+        self.assertEqual(submit.load_plan(self.path), self.plan)
+
+    def test_mark_as_done_cannot_hide_files_or_replacements(self):
+        self.item["markAsDone"] = True
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+        self.item["files"] = []
+        self.item["replaceAttachments"] = [{"id": "old-id"}]
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_mark_as_done_stops_when_attachment_exists(self):
+        client = Mock()
+        client.submission.return_value = {"assignmentSubmission": {"attachments": [{"driveFile": {"id": "file"}}]}}
+        with self.assertRaises(submit.SubmissionError):
+            submit.BrowserSubmitter(Mock(), client).validate_mark_as_done(self.item)
+
+    def test_changed_file_rejected_before_any_browser(self):
+        self.file.write_bytes(b"modified after planning")
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_duplicate_assignment_rejected(self):
+        self.plan["items"].append(self.item.copy())
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_foreign_host_rejected(self):
+        self.item["url"] = "https://example.com/assignment"
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_browser_target_must_match_api(self):
+        client = submit.ClassroomClient(Mock())
+        work = {"title": self.item["title"], "workType": "ASSIGNMENT",
+                "alternateLink": "https://classroom.google.com/c/different/a/task/details"}
+        with patch.object(exporter, "read_json", side_effect=[work, {"state": "CREATED"}]):
+            with self.assertRaises(submit.SubmissionError):
+                client.validate_target(self.item)
+
+    def test_existing_identical_file_is_not_uploaded_again(self):
+        client = submit.ClassroomClient(Mock())
+        client.submission = Mock(return_value={"assignmentSubmission": {"attachments": [
+            {"driveFile": {"id": "drive-id", "title": self.file.name}}]}})
+        metadata = {"size": str(self.file.stat().st_size), "md5Checksum": self.item["files"][0]["md5"]}
+        with patch.object(exporter, "read_json", return_value=metadata):
+            self.assertEqual(client.missing_files(self.item), [])
+
+    def test_same_filename_with_different_content_stops(self):
+        client = submit.ClassroomClient(Mock())
+        client.submission = Mock(return_value={"assignmentSubmission": {"attachments": [
+            {"driveFile": {"id": "drive-id", "title": self.file.name}}]}})
+        with patch.object(exporter, "read_json", return_value={"size": "5", "md5Checksum": "different"}):
+            with self.assertRaises(submit.SubmissionError):
+                client.missing_files(self.item)
+
+    def test_replacement_cannot_remove_unlisted_source_archive(self):
+        self.item["replaceAttachments"] = [{"id": "old-id", "title": "Code.zip", "md5": "a"*32, "size": 10}]
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_pdf_and_zip_replacements_require_matching_new_filename(self):
+        for suffix in (".pdf", ".zip"):
+            with self.subTest(suffix=suffix):
+                target=self.root / ("Replacement"+suffix)
+                target.write_bytes(b"new content")
+                self.item["files"]=[submit.file_record(target)]
+                self.item["replaceAttachments"]=[{"id":"old-id", "title":target.name,"md5":"a"*32,"size":10}]
+                self.save()
+                self.assertEqual(submit.load_plan(self.path),self.plan)
+
+    def test_unsupported_replacement_type_rejected_even_when_named(self):
+        target=self.root / "Program.exe"
+        target.write_bytes(b"new content")
+        self.item["files"]=[submit.file_record(target)]
+        self.item["replaceAttachments"]=[{"id":"old-id", "title":target.name,"md5":"a"*32,"size":10}]
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_replacement_requires_exact_old_hash(self):
+        client = submit.ClassroomClient(Mock())
+        old = {"id": "old-id", "title": self.file.name, "md5": "a"*32, "size": 10}
+        self.item["replaceAttachments"] = [old]
+        client.submission = Mock(return_value={"assignmentSubmission": {"attachments": [
+            {"driveFile": {"id": old["id"], "title": old["title"]}}]}})
+        with patch.object(exporter, "read_json", return_value={"size": "10", "md5Checksum": "b"*32}):
+            with self.assertRaises(submit.SubmissionError):
+                client.replacements(self.item)
+
+    def test_replacement_accepts_only_unchanged_recorded_attachment(self):
+        client = submit.ClassroomClient(Mock())
+        old = {"id": "old-id", "title": self.file.name, "md5": "a"*32, "size": 10}
+        self.item["replaceAttachments"] = [old]
+        client.submission = Mock(return_value={"assignmentSubmission": {"attachments": [
+            {"driveFile": {"id": old["id"], "title": old["title"]}}]}})
+        with patch.object(exporter, "read_json", return_value={"size": "10", "md5Checksum": "a"*32}):
+            self.assertEqual(client.replacements(self.item), [old])
+
+    def test_replacement_dry_run_never_reclaims_or_removes(self):
+        self.item["replaceAttachments"] = [{"id": "old-id", "title": self.file.name, "md5": "a"*32, "size": 10}]
+        self.save()
+        client = Mock()
+        client.validate_target.return_value = {"state": "TURNED_IN"}
+        client.replacements.return_value = self.item["replaceAttachments"]
+        client.missing_files.return_value = self.item["files"]
+        context = Mock()
+        context.pages = [Mock()]
+        args = argparse.Namespace(plan=self.path, job_id=None, check_only=True, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), \
+             patch.object(submit, "hidden_browser", return_value=contextlib.nullcontext(context)), \
+             patch.object(submit, "ensure_account"), patch.object(submit, "BrowserSubmitter") as worker, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = submit.process_plan(args, client)
+        self.assertEqual(result["results"][0]["status"], "READY")
+        worker.assert_not_called()
+
+    def test_completed_replacement_is_not_reclaimed_again(self):
+        self.item["replaceAttachments"] = [{"id": "old-id", "title": self.file.name, "md5": "a"*32, "size": 10}]
+        self.save()
+        client = Mock()
+        client.validate_target.return_value = {"state": "TURNED_IN"}
+        client.replacements.return_value = []
+        client.missing_files.return_value = []
+        context = Mock()
+        page = Mock()
+        context.pages = [page]
+        args = argparse.Namespace(plan=self.path, job_id=None, check_only=False, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), \
+             patch.object(submit, "hidden_browser", return_value=contextlib.nullcontext(context)), \
+             patch.object(submit, "BrowserSubmitter") as worker, contextlib.redirect_stdout(io.StringIO()):
+            result = submit.process_plan(args, client)
+        self.assertEqual(result["results"][0]["status"], "ALREADY_SUBMITTED")
+        page.goto.assert_not_called()
+        worker.assert_not_called()
+
+    def test_add_attachments_flag_validation(self):
+        self.item["addAttachments"] = True
+        self.save()
+        self.assertEqual(submit.load_plan(self.path), self.plan)
+        for bad in ({"addAttachments": "yes"}, {"addAttachments": True, "markAsDone": True},
+                    {"addAttachments": True, "replaceAttachments": [{"id": "x"}]}):
+            self.item.pop("markAsDone", None)
+            self.item.pop("replaceAttachments", None)
+            self.item.update(bad)
+            self.save()
+            with self.assertRaises(submit.SubmissionError):
+                submit.load_plan(self.path)
+
+    def _run_add(self, state, missing, check_only=False):
+        self.item["addAttachments"] = True
+        self.save()
+        client = Mock()
+        client.validate_target.return_value = {"state": state}
+        client.missing_files.side_effect = [missing, missing, []] if missing else [[]] * 3
+        context = Mock()
+        context.pages = [Mock()]
+        args = argparse.Namespace(plan=self.path, job_id=None, check_only=check_only, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), \
+             patch.object(submit, "hidden_browser", return_value=contextlib.nullcontext(context)), \
+             patch.object(submit, "ensure_account"), patch.object(submit, "open_assignment"), \
+             patch.object(submit, "BrowserSubmitter") as worker, contextlib.redirect_stdout(io.StringIO()):
+            result = submit.process_plan(args, client)
+        return result, worker.return_value
+
+    def test_add_attachments_reclaims_uploads_without_removing(self):
+        result, worker = self._run_add("TURNED_IN", self.item["files"])
+        self.assertEqual(result["results"][0]["status"], "TURNED_IN")
+        worker.reclaim.assert_called_once()
+        worker.upload.assert_called_once()
+        worker.remove_attachment.assert_not_called()
+        worker.turn_in.assert_called_once()
+
+    def test_add_attachments_skips_when_file_already_attached(self):
+        result, worker = self._run_add("TURNED_IN", [])
+        self.assertEqual(result["results"][0]["status"], "ALREADY_SUBMITTED")
+        worker.reclaim.assert_not_called()
+
+    def test_reclaim_waits_for_async_submission_sidebar(self):
+        page=Mock();client=Mock()
+        client.submission.return_value={"state":"RECLAIMED_BY_STUDENT"}
+        button=page.get_by_role.return_value.first
+        button.is_enabled.return_value=True
+        submit.BrowserSubmitter(page,client).reclaim(self.item)
+        button.wait_for.assert_called_once_with(state="visible",timeout=15000)
+        button.click.assert_called_once_with(timeout=3000)
+
+    def test_reclaim_never_clicks_disabled_control(self):
+        page=Mock();client=Mock()
+        button=page.get_by_role.return_value.first
+        button.is_enabled.return_value=False
+        with self.assertRaises(submit.SubmissionError):
+            submit.BrowserSubmitter(page,client).reclaim(self.item)
+        button.click.assert_not_called()
+        client.submission.assert_not_called()
+
+    def test_background_worker_is_hidden_and_below_normal_priority(self):
+        args = argparse.Namespace(plan=self.path, credentials=self.root / "credentials.json", check_only=True, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), patch.object(submit.subprocess, "Popen") as popen:
+            submit.start_job(args)
+            command = popen.call_args.args[0]
+            self.assertIn("--check-only", command)
+            if os.name == "nt":
+                self.assertTrue(command[0].endswith("pythonw.exe"))
+                flags = popen.call_args.kwargs["creationflags"]
+                self.assertTrue(flags & submit.subprocess.CREATE_NO_WINDOW)
+                self.assertTrue(flags & submit.subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+
+    def test_missing_oauth_never_opens_login_in_background(self):
+        with patch.object(exporter, "token_path", return_value=self.root / "missing-token.json"), \
+             patch.object(exporter.InstalledAppFlow, "from_client_config") as flow:
+            with self.assertRaises(exporter.AuthenticationRequired):
+                exporter.authorize(self.root / "missing-credentials.json", False, interactive=False)
+            flow.assert_not_called()
+
+    def test_readonly_scope_alias_reuses_existing_oauth(self):
+        token = self.root / "token.json"
+        token.touch()
+        credentials = Mock()
+        credentials.valid = True
+        credentials.scopes = [exporter.COURSEWORK_SCOPE_ALIAS if value == exporter.COURSEWORK_SCOPE else value
+                              for value in exporter.SCOPES]
+        with patch.object(exporter, "token_path", return_value=token), \
+             patch.object(exporter.Credentials, "from_authorized_user_file", return_value=credentials), \
+             patch.object(exporter.InstalledAppFlow, "from_client_config") as flow:
+            self.assertIs(exporter.authorize(self.root / "credentials.json", False, interactive=False), credentials)
+            flow.assert_not_called()
+
+    def test_browser_profile_lock(self):
+        with submit.profile_lock(self.root):
+            with self.assertRaises(submit.SubmissionError):
+                with submit.profile_lock(self.root):
+                    self.fail("Second lock acquired")
+
+    def test_invalid_job_id_rejected(self):
+        with self.assertRaises(submit.SubmissionError):
+            submit.job_path("../other-file")
+
+    def test_cold_google_picker_waits_for_initialized_browse_button(self):
+        frame = Mock()
+        frame.url = "https://drive.google.com/picker"
+        frame.is_detached.return_value = False
+        page = Mock()
+        page.frames = [frame]
+        client = Mock()
+        record = self.item["files"][0]
+        client.missing_files.side_effect = [[record], []]
+        with patch.object(submit, "click_visible", side_effect=[True, False, False]), \
+             patch.object(submit.time, "sleep"):
+            submit.BrowserSubmitter(page, client).upload(self.item, record)
+        frame.locator.assert_not_called()
+
+    def test_upload_timeout_does_not_duplicate_a_confirmed_attachment(self):
+        page = Mock()
+        client = Mock()
+        client.missing_files.return_value = []
+        worker = submit.BrowserSubmitter(page, client)
+        worker._upload_once = Mock(side_effect=submit.UploadUnconfirmed("timeout"))
+        worker.upload(self.item, self.item["files"][0])
+        worker._upload_once.assert_called_once()
+        page.goto.assert_not_called()
+
+    def test_upload_does_not_retry_unrelated_errors(self):
+        worker = submit.BrowserSubmitter(Mock(), Mock())
+        worker._upload_once = Mock(side_effect=submit.SubmissionError("wrong target"))
+        with self.assertRaises(submit.SubmissionError):
+            worker.upload(self.item, self.item["files"][0])
+        worker._upload_once.assert_called_once()
+
+    def test_navigation_abort_retries_the_same_verified_assignment(self):
+        from playwright.sync_api import Error
+        page = Mock()
+        page.goto.side_effect = [Error("net::ERR_ABORTED"), None]
+        submit.open_assignment(page, self.item)
+        self.assertEqual(page.goto.call_count, 2)
+        for call in page.goto.call_args_list:
+            self.assertEqual(call.args[0], self.item["url"])
+
+    def test_navigation_does_not_retry_other_errors(self):
+        from playwright.sync_api import Error
+        page = Mock()
+        page.goto.side_effect = Error("certificate error")
+        with self.assertRaises(Error):
+            submit.open_assignment(page, self.item)
+        page.goto.assert_called_once()
+
+    def test_visible_login_is_detected_without_launching_another_window(self):
+        submit.atomic_json(self.root / "browser-login.json", {"pid": os.getpid()})
+        self.assertTrue(submit.login_running(self.root))
+
+    def test_check_only_never_uploads_or_turns_in(self):
+        client = Mock()
+        client.validate_target.return_value = {"state": "CREATED"}
+        client.missing_files.return_value = self.item["files"]
+        context = Mock()
+        context.pages = [Mock()]
+        args = argparse.Namespace(plan=self.path, job_id=None, check_only=True, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), \
+             patch.object(submit, "hidden_browser", return_value=contextlib.nullcontext(context)), \
+             patch.object(submit, "ensure_account"), patch.object(submit, "BrowserSubmitter") as worker, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = submit.process_plan(args, client)
+            self.assertEqual(result["results"][0]["status"], "READY")
+            worker.assert_not_called()
+
+    def test_already_submitted_work_is_not_opened_or_modified(self):
+        client = Mock()
+        client.validate_target.return_value = {"state": "TURNED_IN"}
+        page = Mock()
+        context = Mock()
+        context.pages = [page]
+        args = argparse.Namespace(plan=self.path, job_id=None, check_only=False, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), \
+             patch.object(submit, "hidden_browser", return_value=contextlib.nullcontext(context)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = submit.process_plan(args, client)
+        self.assertEqual(result["results"][0]["status"], "ALREADY_SUBMITTED")
+        page.goto.assert_not_called()
+        client.missing_files.assert_not_called()
+
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/picker":
+            if self.server.picker_mode == "delayed":
+                controls = '''<input id="files" type="file" hidden>
+                <button onclick="files.click();setTimeout(()=>files.onchange=send,250)">Перегляд</button>'''
+            elif self.server.picker_mode == "browse":
+                controls = '''<input id="files" type="file" hidden onchange="send()">
+                <button onclick="files.click()">Перегляд</button>'''
+            else:
+                controls = '<input type="file" multiple><button onclick="send()">Add</button>'
+            html = controls + '''
+            <script>async function send(){
+            const names=Array.from(document.querySelector('input').files).map(f=>f.name);
+            await fetch('/attach',{method:'POST',body:JSON.stringify(names)});
+            parent.postMessage('attached','*');}</script>'''
+        else:
+            html = '''<button aria-label="Google Account student@example.com">Account</button>
+            <h1>Test assignment</h1><button id="addWork" onclick="menu.hidden=false">Add or create</button>
+            <div id="menu" role="menu" hidden><button role="menuitem" onclick="picker()">File</button></div>
+            <div id="holder"></div><button id="submitWork" onclick="confirmDialog.hidden=false">Turn in</button>
+            <div id="confirmDialog" role="dialog" hidden><p>Submit?</p>
+            <button onclick="done()">Turn in</button></div>
+            <script>if(MODE==='loading') {addWork.disabled=true;setTimeout(()=>addWork.disabled=false,700);}
+            function picker(){menu.hidden=true;holder.innerHTML='<iframe src="/picker"></iframe>';}
+            window.onmessage=()=>{holder.innerHTML='';
+              if(MODE==='sidebar') {submitWork.disabled=true;setTimeout(()=>submitWork.disabled=false,700);}};
+            async function done(){await fetch('/submit',{method:'POST'});confirmDialog.hidden=true;}</script>'''.replace('MODE',json.dumps(self.server.picker_mode))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(html.encode("utf-8"))
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == "/attach":
+            self.server.attachments.update(json.loads(body))
+        if self.path == "/submit":
+            self.server.state = "TURNED_IN"
+        self.send_response(200)
+        self.end_headers()
+
+
+class BrowserIntegrationTests(unittest.TestCase):
+    def test_headless_upload_via_iframe_and_turn_in(self):
+        self.run_fixture("direct")
+
+    def test_browse_chooser_with_automatic_iframe_removal(self):
+        self.run_fixture("browse")
+
+    def test_picker_finishes_initializing_after_opening_file_chooser(self):
+        self.run_fixture("delayed")
+
+    def test_submission_waits_until_sidebar_finishes_reloading(self):
+        self.run_fixture("sidebar")
+
+    def test_upload_waits_for_initial_submission_sidebar(self):
+        self.run_fixture("loading")
+
+    def run_fixture(self, mode):
+        with tempfile.TemporaryDirectory() as scratch:
+            file = Path(scratch) / "Звіт.docx"
+            file.write_bytes(b"local fixture only")
+            record = submit.file_record(file)
+            item = {"files": [record]}
+            server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+            server.attachments = set()
+            server.state = "CREATED"
+            server.picker_mode = mode
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            client = Mock()
+            client.missing_files.side_effect = lambda item: [r for r in item["files"] if r["name"] not in server.attachments]
+            client.submission.side_effect = lambda item: {"state": server.state}
+            try:
+                with submit.hidden_browser(Path(scratch) / "browser") as context:
+                    page = context.pages[0]
+                    page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    submit.ensure_account(page, "student@example.com")
+                    worker = submit.BrowserSubmitter(page, client)
+                    worker.upload(item, record)
+                    self.assertEqual(server.attachments, {file.name})
+                    worker.turn_in(item)
+                    self.assertEqual(server.state, "TURNED_IN")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
