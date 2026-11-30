@@ -294,16 +294,25 @@ class SubmissionItem(BaseModel):
     """One assignment in a batch submission."""
     course: str = Field(description="Course ID, title or a unique part of the title.")
     assignment: str = Field(description="Assignment ID, title or a unique part of the title.")
-    files: list[str] = Field(default_factory=list, description="Absolute file paths, 1-20 (none for mark_done).")
+    files: list[str] = Field(default_factory=list,
+                             description="Absolute file paths, up to 20 (none for mark_done).")
+    links: list[str] = Field(default_factory=list,
+                             description="https links to attach, e.g. unlisted YouTube videos (none for mark_done).")
     mode: Mode = "turn_in"
 
 
-def checked_paths(files, mode):
+def checked_paths(files, mode, links=()):
     paths = [Path(item) for item in files]
-    if mode == "mark_done" and paths:
-        raise ToolError("Для mark_done список files має бути порожнім.")
-    if mode != "mark_done" and not 1 <= len(paths) <= 20:
-        raise ToolError("Потрібно від 1 до 20 файлів на завдання.")
+    if mode == "mark_done" and (paths or links):
+        raise ToolError("Для mark_done списки files і links мають бути порожніми.")
+    if mode == "replace_files" and links:
+        raise ToolError("replace_files замінює лише файли; посилання додаються режимом add_files або turn_in.")
+    if mode != "mark_done" and (len(paths) > 20 or not (paths or links)):
+        raise ToolError("Потрібно до 20 файлів або хоча б одне посилання на завдання.")
+    try:
+        submitter.validate_links(list(links))
+    except submitter.SubmissionError as error:
+        raise ToolError(str(error)) from error
     for path in paths:
         if not path.is_absolute():
             raise ToolError(f"Потрібен абсолютний шлях: {path}")
@@ -349,7 +358,7 @@ def plan_and_start(items, confirm, account):
     account = account_for(account)
     if not items:
         raise ToolError("Список завдань порожній.")
-    prepared = [(item, checked_paths(item.files, item.mode)) for item in items]
+    prepared = [(item, checked_paths(item.files, item.mode, item.links)) for item in items]
     with api_session() as session:
         courses = list(exporter.pages(session, exporter.CLASSROOM, "courses"))
         batches, works_by_course, seen = {}, {}, set()
@@ -362,7 +371,7 @@ def plan_and_start(items, confirm, account):
             if (selected["id"], work["id"]) in seen:
                 raise ToolError(f"Завдання повторюється у списку: {work['title']}")
             seen.add((selected["id"], work["id"]))
-            mapping = {"title": work["title"], "files": paths}
+            mapping = {"title": work["title"], "files": paths, **({"links": item.links} if item.links else {})}
             if item.mode in MODE_FLAGS:
                 mapping[MODE_FLAGS[item.mode]] = True
             batches.setdefault(selected["id"], {"course": selected["id"], "assignments": []})["assignments"].append(mapping)
@@ -377,6 +386,7 @@ def plan_and_start(items, confirm, account):
             "items": [{"course": entry["course"], "assignment": entry["title"],
                        "stateBefore": entry["stateAtPreparation"],
                        "files": [record["name"] for record in entry["files"]],
+                       "links": entry.get("links", []),
                        "replaces": [old["title"] for old in entry.get("replaceAttachments", [])]}
                       for entry in plan["items"]],
             "next": "Викличте submission_status з цим jobId через 10-30 секунд."}
@@ -387,20 +397,21 @@ SUBMIT = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent
 
 @server.tool(annotations=SUBMIT)
 @tool_errors
-def submit_assignment(course: str, assignment: str, files: list[str], mode: Mode = "turn_in",
-                      confirm: bool = False, account: str | None = None) -> dict:
-    """Attach local files to an assignment and turn it in, in a background headless browser.
+def submit_assignment(course: str, assignment: str, files: list[str] | None = None, mode: Mode = "turn_in",
+                      confirm: bool = False, account: str | None = None, links: list[str] | None = None) -> dict:
+    """Attach local files and/or links to an assignment and turn it in, in a background headless browser.
 
-    files: absolute paths, 1-20 files (empty for mark_done).
+    files: absolute paths, up to 20 files. links: https addresses such as unlisted YouTube videos;
+    Classroom shows YouTube links as video attachments. Both are empty for mark_done.
     mode: turn_in = attach and turn in; add_files = unsubmit a turned-in work, add only the missing
-    files and turn it in again (nothing is removed); replace_files = remove the attached files that
+    files and links and turn it in again (nothing is removed); replace_files = remove the attached files that
     have the same names as the new ones but different content, attach the new versions and turn in
     again (DOCX, PDF, ZIP, PPTX only); mark_done = turn in without files.
     confirm=false only checks access and files. Use confirm=true only after the user agrees.
     Returns a job ID; poll submission_status for the result.
     """
-    return plan_and_start([SubmissionItem(course=course, assignment=assignment, files=files, mode=mode)],
-                          confirm, account)
+    return plan_and_start([SubmissionItem(course=course, assignment=assignment, files=files or [],
+                                          links=links or [], mode=mode)], confirm, account)
 
 
 @server.tool(annotations=SUBMIT)

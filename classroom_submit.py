@@ -13,7 +13,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import classroom_export as exporter
 
@@ -26,6 +26,9 @@ UPLOAD_TAB = r"^(Додати|Завантажити|Завантаження|Up
 BROWSE_BUTTON = r"(Browse|Select files|Choose files|Переглянути|Перегляд|Огляд|Обрати файли|Вибрати файли|Выбрать файлы)"
 PICKER_CONFIRM = r"^(Додати|Вставити|Готово|Завантажити|Add|Insert|Done|Upload|Добавить|Вставить)$"
 TURN_IN = r"^(Здати|Turn in|Здать|Позначити як виконане|Mark as done|Отметить как выполненное)$"
+LINK_ITEM = r"^(Посилання|Link|Ссылка)$"
+LINK_CONFIRM = r"^(Додати посилання|Add link|Добавить ссылку|Додати|Add|Добавить)$"
+YOUTUBE_HOSTS = {"youtube.com", "youtube-nocookie.com", "music.youtube.com"}
 
 
 class SubmissionError(Exception):
@@ -62,6 +65,51 @@ def atomic_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def link_key(url):
+    """Comparable identity of a link; Classroom stores YouTube links as youtubeVideo attachments."""
+    parsed = urlsplit(url.strip())
+    host = (parsed.hostname or "").lower()
+    for prefix in ("www.", "m."):
+        host = host.removeprefix(prefix)
+    video = None
+    if host == "youtu.be":
+        video = parsed.path.strip("/").split("/")[0]
+    elif host in YOUTUBE_HOSTS:
+        parts = parsed.path.strip("/").split("/")
+        if parsed.path == "/watch":
+            video = parse_qs(parsed.query).get("v", [None])[0]
+        elif len(parts) >= 2 and parts[0] in {"shorts", "embed", "live", "v"}:
+            video = parts[1]
+    if video and re.fullmatch(r"[\w-]{6,20}", video):
+        return ("youtube", video)
+    query = f"?{parsed.query}" if parsed.query else ""
+    return ("url", f"{parsed.scheme.lower()}://{host}{parsed.path.rstrip('/')}{query}")
+
+
+def attachment_key(attachment):
+    if "youtubeVideo" in attachment:
+        return ("youtube", attachment["youtubeVideo"].get("id"))
+    if "link" in attachment:
+        return link_key(attachment["link"].get("url", ""))
+    return None
+
+
+def validate_links(links):
+    if not isinstance(links, list) or len(links) > 20:
+        raise SubmissionError("Посилання передаються списком, не більше 20 на завдання.")
+    keys = set()
+    for url in links:
+        parsed = urlsplit(url) if isinstance(url, str) else None
+        if (parsed is None or parsed.scheme != "https" or not parsed.hostname or len(url) > 2000
+                or re.search(r"\s", url)):
+            raise SubmissionError(f"Посилання має бути повною адресою https:// без пробілів: {url}")
+        key = link_key(url)
+        if key in keys:
+            raise SubmissionError(f"Посилання повторюється: {url}")
+        keys.add(key)
+    return links
+
+
 def file_record(path):
     path = Path(path).resolve(strict=True)
     if not path.is_file():
@@ -92,11 +140,12 @@ def load_plan(path):
         if "addAttachments" in item and (item["addAttachments"] is not True or item.get("markAsDone")
                                          or item.get("replaceAttachments")):
             raise SubmissionError("addAttachments має бути true і не поєднується з заміною чи позначенням виконаним.")
+        validate_links(item.get("links", []))
         if item.get("markAsDone") is True:
-            if item.get("files") != [] or item.get("replaceAttachments"):
-                raise SubmissionError("Позначення виконаним має містити порожній список файлів без замін.")
-        elif not item.get("files") or len(item["files"]) > 20:
-            raise SubmissionError("Для завдання потрібно від 1 до 20 файлів.")
+            if item.get("files") != [] or item.get("replaceAttachments") or item.get("links"):
+                raise SubmissionError("Позначення виконаним має містити порожній список файлів без замін і посилань.")
+        elif not (item.get("files") or item.get("links")) or len(item.get("files", [])) > 20:
+            raise SubmissionError("Для завдання потрібно від 1 до 20 файлів або хоча б одне посилання.")
         names = set()
         for record in item["files"]:
             current = file_record(record["path"])
@@ -185,6 +234,14 @@ class ClassroomClient:
             raise SubmissionError("Разом з наявними вкладеннями буде більше 20 файлів.")
         return missing
 
+    def missing_links(self, item):
+        attachments = self.submission(item).get("assignmentSubmission", {}).get("attachments", [])
+        present = {attachment_key(attachment) for attachment in attachments} - {None}
+        missing = [url for url in item.get("links", []) if link_key(url) not in present]
+        if len(attachments) + len(missing) > 20:
+            raise SubmissionError("Разом з наявними вкладеннями буде більше 20 вкладень.")
+        return missing
+
 
 REPLACEABLE = {".docx", ".pdf", ".zip", ".pptx"}
 
@@ -245,13 +302,14 @@ def prepare_plan(manifest_path, output, client):
             modes = [key for key in ("markAsDone", "addAttachments", "replaceFiles") if mapping.get(key) is True]
             if len(modes) > 1:
                 raise SubmissionError(f"Для {mapping['title']} можна вказати лише один режим: {', '.join(modes)}.")
-            files = [file_record(manifest_path.parent / name) for name in mapping["files"]]
+            files = [file_record(manifest_path.parent / name) for name in mapping.get("files", [])]
             item = {"courseId": course["id"], "course": course["name"],
                 "courseWorkId": work["id"], "submissionId": submission["id"],
                 "title": work["title"], "url": submission.get("alternateLink") or work["alternateLink"],
                 "stateAtPreparation": submission["state"], "files": files,
                 **({"markAsDone": True} if mapping.get("markAsDone") is True else {}),
-                **({"addAttachments": True} if mapping.get("addAttachments") is True else {})}
+                **({"addAttachments": True} if mapping.get("addAttachments") is True else {}),
+                **({"links": validate_links(list(mapping["links"]))} if mapping.get("links") else {})}
             if mapping.get("replaceFiles") is True:
                 item["replaceAttachments"] = planned_replacements(client, submission, files)
             plan["items"].append(item)
@@ -545,11 +603,47 @@ class BrowserSubmitter:
         finally:
             self.page.remove_listener("filechooser", handle_chooser)
 
+    def add_link(self, item, url):
+        """Attach one link through "Add or create" -> "Link" and confirm it through the API."""
+        key = link_key(url)
+        add_button = self.page.get_by_role("button", name=re.compile(ADD_BUTTON, re.I)).first
+        try:
+            add_button.wait_for(state="visible", timeout=30000)
+            add_button.click(timeout=30000)
+            self.page.get_by_role("menuitem", name=re.compile(LINK_ITEM, re.I)).first.click(timeout=15000)
+            field = self.page.get_by_role("dialog").get_by_role("textbox").first
+            field.wait_for(state="visible", timeout=30000)
+            field.fill(url)
+            deadline = time.monotonic() + 30
+            while True:
+                # The confirm button stays disabled until Classroom has validated the address.
+                dialogs = [dialog for dialog in self.page.get_by_role("dialog").all() if dialog.is_visible()]
+                if any(click_visible(dialog, "button", LINK_CONFIRM) for dialog in dialogs):
+                    break
+                if time.monotonic() > deadline:
+                    raise SubmissionError("Classroom не дав підтвердити посилання за 30 секунд.")
+                time.sleep(.5)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                attached = self.client.submission(item).get("assignmentSubmission", {}).get("attachments", [])
+                if any(attachment_key(attachment) == key for attachment in attached):
+                    return
+                time.sleep(.5)
+            raise SubmissionError(f"Classroom не підтвердив прикріплення посилання {url}.")
+        except Exception:
+            try:
+                self.page.screenshot(path=str(state_directory() / "jobs" / "last-link-error.png"), full_page=True)
+            except Exception:
+                pass
+            raise
+
     def turn_in(self, item):
         if item.get("markAsDone") is True:
             self.validate_mark_as_done(item)
         if self.client.missing_files(item):
             raise SubmissionError("Перед здачею не підтверджено всі файли.")
+        if item.get("links") and self.client.missing_links(item):
+            raise SubmissionError("Перед здачею не підтверджено всі посилання.")
         # Classroom reloads the submission sidebar after the upload dialog closes.
         # The assignment heading can already be visible while the button is absent.
         button = self.page.get_by_role("button", name=re.compile(TURN_IN, re.I)).first
@@ -592,11 +686,12 @@ def process_plan(args, client):
                 remote = client.validate_target(item)
                 result = {"course": item["course"], "title": item["title"], "submissionId": item["submissionId"]}
                 pending = client.replacements(item) if item.get("replaceAttachments") else []
-                # addAttachments: return a turned-in work only to attach new files; nothing is removed.
+                links_missing = client.missing_links(item) if item.get("links") else []
+                # addAttachments: return a turned-in work only to attach new files or links; nothing is removed.
                 adding = (item.get("addAttachments") is True and remote["state"] in SUBMITTED
-                          and not pending and bool(client.missing_files(item)))
+                          and not pending and (bool(client.missing_files(item)) or bool(links_missing)))
                 if adding and remote["state"] != "TURNED_IN":
-                    raise SubmissionError("Додавати файли можна лише до зданої, ще не повернутої викладачем роботи.")
+                    raise SubmissionError("Додавати файли чи посилання можна лише до зданої, ще не повернутої викладачем роботи.")
                 if remote["state"] in SUBMITTED and not pending and not adding:
                     if item.get("replaceAttachments") and client.missing_files(item):
                         raise SubmissionError("Попереднього звіту вже немає, але новий у зданій роботі не підтверджено.")
@@ -608,6 +703,8 @@ def process_plan(args, client):
                             BrowserSubmitter(page, client).validate_mark_as_done(item)
                         result["status"] = "READY"
                         result["missingFiles"] = len(client.missing_files(item, ignore_replacements=True)) if pending else len(client.missing_files(item))
+                        if item.get("links"):
+                            result["missingLinks"] = len(links_missing)
                     else:
                         submitter = BrowserSubmitter(page, client)
                         if pending:
@@ -633,6 +730,12 @@ def process_plan(args, client):
                             status["active"].update(phase="UPLOADING", file=record["name"])
                             atomic_json(status_path, status)
                             submitter.upload(item, record)
+                        for url in (client.missing_links(item) if item.get("links") else []):
+                            # A fresh page closes any picker left by the previous attachment.
+                            open_assignment(page, item, plan["account"])
+                            status["active"].update(phase="LINKING", link=url)
+                            atomic_json(status_path, status)
+                            submitter.add_link(item, url)
                         status["active"].update(phase="TURNING_IN")
                         atomic_json(status_path, status)
                         # Refresh the sidebar after Drive reports the final attachment.

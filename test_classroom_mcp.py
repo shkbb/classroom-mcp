@@ -96,6 +96,16 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(result.is_error)
         self.assertIn("абсолютний", result.content[0].text)
 
+    def test_links_are_checked_before_any_plan(self):
+        for arguments, message in (({"links": ["http://youtu.be/dQw4w9WgXcQ"]}, "https://"),
+                                   ({"links": ["https://youtu.be/dQw4w9WgXcQ"], "mode": "mark_done"}, "mark_done"),
+                                   ({"links": ["https://youtu.be/dQw4w9WgXcQ"], "mode": "replace_files"}, "replace_files"),
+                                   ({}, "посилання")):
+            result = call("submit_assignment", {"course": "100", "assignment": "ПР 2",
+                                                "account": "student@example.com", **arguments})
+            self.assertTrue(result.is_error, arguments)
+            self.assertIn(message, result.content[0].text)
+
     def test_submit_without_confirm_only_checks(self):
         with tempfile.TemporaryDirectory() as root:
             report = Path(root) / "report.docx"

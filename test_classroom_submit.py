@@ -390,7 +390,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
         else:
             html = '''<button aria-label="Google Account student@example.com">Account</button>
             <h1>Test assignment</h1><button id="addWork" onclick="menu.hidden=false">Add or create</button>
-            <div id="menu" role="menu" hidden><button role="menuitem" onclick="picker()">File</button></div>
+            <div id="menu" role="menu" hidden><button role="menuitem" onclick="picker()">File</button>
+            <button role="menuitem" onclick="menu.hidden=true;linkDialog.hidden=false">Link</button></div>
+            <div id="linkDialog" role="dialog" hidden><input aria-label="Link" id="linkInput"
+              oninput="addLink.disabled=!this.value"><button id="addLink" disabled onclick="sendLink()">Add link</button></div>
             <div id="holder"></div><button id="submitWork" onclick="confirmDialog.hidden=false">Turn in</button>
             <div id="confirmDialog" role="dialog" hidden><p>Submit?</p>
             <button onclick="done()">Turn in</button></div>
@@ -398,7 +401,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             function picker(){menu.hidden=true;holder.innerHTML='<iframe src="/picker"></iframe>';}
             window.onmessage=()=>{holder.innerHTML='';
               if(MODE==='sidebar') {submitWork.disabled=true;setTimeout(()=>submitWork.disabled=false,700);}};
-            async function done(){await fetch('/submit',{method:'POST'});confirmDialog.hidden=true;}</script>'''.replace('MODE',json.dumps(self.server.picker_mode))
+            async function done(){await fetch('/submit',{method:'POST'});confirmDialog.hidden=true;}
+            async function sendLink(){await fetch('/link',{method:'POST',body:linkInput.value});linkDialog.hidden=true;}</script>'''.replace('MODE',json.dumps(self.server.picker_mode))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -410,6 +414,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.server.attachments.update(json.loads(body))
         if self.path == "/submit":
             self.server.state = "TURNED_IN"
+        if self.path == "/link":
+            self.server.links.append(body.decode("utf-8"))
         self.send_response(200)
         self.end_headers()
 
@@ -438,6 +444,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             item = {"files": [record]}
             server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
             server.attachments = set()
+            server.links = []
             server.state = "CREATED"
             server.picker_mode = mode
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -459,6 +466,126 @@ class BrowserIntegrationTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_link_dialog_attaches_youtube_link_and_turns_in(self):
+        url = "https://youtu.be/dQw4w9WgXcQ"
+        item = {"files": [], "links": [url]}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        server.attachments, server.links, server.state, server.picker_mode = set(), [], "CREATED", "direct"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def submission(_item):
+            # Classroom turns a YouTube link into a youtubeVideo attachment.
+            videos = [{"youtubeVideo": {"id": submit.link_key(link)[1]}} for link in server.links]
+            return {"state": server.state, "assignmentSubmission": {"attachments": videos}}
+
+        client = Mock()
+        client.submission.side_effect = submission
+        client.missing_files.return_value = []
+        client.missing_links.side_effect = lambda item: [
+            link for link in item["links"] if submit.link_key(link)[1] not in
+            {submit.link_key(saved)[1] for saved in server.links}]
+        try:
+            with tempfile.TemporaryDirectory() as scratch, submit.hidden_browser(Path(scratch) / "browser") as context:
+                page = context.pages[0]
+                page.goto(f"http://127.0.0.1:{server.server_port}/")
+                worker = submit.BrowserSubmitter(page, client)
+                worker.add_link(item, url)
+                self.assertEqual(server.links, [url])
+                worker.turn_in(item)
+                self.assertEqual(server.state, "TURNED_IN")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+class LinkTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.url = "https://youtu.be/dQw4w9WgXcQ"
+        self.item = {"courseId": "1", "courseWorkId": "2", "submissionId": "3",
+                     "course": "Test course", "title": "Test assignment",
+                     "url": "https://classroom.google.com/c/one/a/two/details",
+                     "files": [], "links": [self.url]}
+        self.plan = {"schemaVersion": 1, "account": "student@example.com", "items": [self.item]}
+        self.path = self.root / "plan.json"
+
+    def save(self):
+        submit.atomic_json(self.path, self.plan)
+
+    def test_youtube_forms_share_one_identity(self):
+        forms = ["https://youtu.be/dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+                 "https://m.youtube.com/watch?v=dQw4w9WgXcQ", "https://youtube.com/shorts/dQw4w9WgXcQ"]
+        self.assertEqual({submit.link_key(form) for form in forms}, {("youtube", "dQw4w9WgXcQ")})
+        self.assertEqual(submit.attachment_key({"youtubeVideo": {"id": "dQw4w9WgXcQ"}}), ("youtube", "dQw4w9WgXcQ"))
+        self.assertEqual(submit.link_key("https://Example.com/page/"), submit.link_key("https://example.com/page"))
+
+    def test_links_only_plan_is_valid(self):
+        self.save()
+        self.assertEqual(submit.load_plan(self.path), self.plan)
+
+    def test_unsafe_or_duplicate_links_rejected(self):
+        for links in (["http://youtu.be/dQw4w9WgXcQ"], ["youtu.be/dQw4w9WgXcQ"], ["https://a.b/x y"],
+                      [self.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ"], "https://youtu.be/x"):
+            self.item["links"] = links
+            self.save()
+            with self.assertRaises(submit.SubmissionError):
+                submit.load_plan(self.path)
+
+    def test_mark_as_done_cannot_carry_links(self):
+        self.item["markAsDone"] = True
+        self.save()
+        with self.assertRaises(submit.SubmissionError):
+            submit.load_plan(self.path)
+
+    def test_missing_links_matches_youtube_attachment(self):
+        client = submit.ClassroomClient(Mock())
+        other = "https://example.com/report"
+        self.item["links"] = ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", other]
+        attached = {"assignmentSubmission": {"attachments": [{"youtubeVideo": {"id": "dQw4w9WgXcQ"}},
+                                                             {"driveFile": {"id": "f"}}]}}
+        with patch.object(client, "submission", return_value=attached):
+            self.assertEqual(client.missing_links(self.item), [other])
+
+    def _run(self, state, missing_links):
+        self.item["addAttachments"] = True
+        self.save()
+        client = Mock()
+        client.validate_target.return_value = {"state": state}
+        client.missing_files.return_value = []
+        client.missing_links.side_effect = [missing_links, missing_links, []]
+        context = Mock()
+        context.pages = [Mock()]
+        args = argparse.Namespace(plan=self.path, job_id=None, check_only=False, limit=1)
+        with patch.object(submit, "state_directory", return_value=self.root), \
+             patch.object(submit, "hidden_browser", return_value=contextlib.nullcontext(context)), \
+             patch.object(submit, "ensure_account"), patch.object(submit, "open_assignment"), \
+             patch.object(submit, "BrowserSubmitter") as worker, contextlib.redirect_stdout(io.StringIO()):
+            result = submit.process_plan(args, client)
+        return result, worker.return_value
+
+    def test_adding_link_reclaims_links_and_turns_in_without_uploading(self):
+        result, worker = self._run("TURNED_IN", [self.url])
+        self.assertEqual(result["results"][0]["status"], "TURNED_IN")
+        worker.reclaim.assert_called_once()
+        worker.add_link.assert_called_once_with(self.item | {"addAttachments": True}, self.url)
+        worker.upload.assert_not_called()
+        worker.remove_attachment.assert_not_called()
+        worker.turn_in.assert_called_once()
+
+    def test_link_already_attached_leaves_work_alone(self):
+        result, worker = self._run("TURNED_IN", [])
+        self.assertEqual(result["results"][0]["status"], "ALREADY_SUBMITTED")
+        worker.reclaim.assert_not_called()
+        worker.add_link.assert_not_called()
+
+    def test_graded_work_is_not_reclaimed_for_a_link(self):
+        with self.assertRaises(submit.SubmissionError):
+            self._run("RETURNED", [self.url])
 
 
 class ReplacementPlanTests(unittest.TestCase):

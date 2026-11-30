@@ -121,16 +121,16 @@ For submissions the server uses its own browser profile, separate from your ever
 
 Sign in to your school account in the window that opens, then close it. You type the password yourself; the server never sees it. After that the browser runs without windows.
 
-`submit_assignment` has three modes:
+`submit_assignment` has four modes:
 
 | Mode | What happens |
 | --- | --- |
-| `turn_in` | Attach the files and turn in |
-| `add_files` | Unsubmit an already turned-in work, attach only the missing files and turn it in again. Existing attachments are never removed |
+| `turn_in` | Attach the files and links, then turn in |
+| `add_files` | Unsubmit an already turned-in work, attach only the missing files and links and turn it in again. Existing attachments are never removed |
 | `replace_files` | Replace attached files that have the same name as the new ones but different content, then turn in again. Works for DOCX, PDF, ZIP and PPTX |
-| `mark_done` | Mark as done without files |
+| `mark_done` | Mark as done without files or links |
 
-Without `confirm=true` the server only checks access to the assignment and the files and changes nothing. The server instructions tell the assistant to show you the check result first and to submit only after you agree. Files are passed as absolute paths, up to 20 per assignment. `submit_batch` takes a list of the same items, checks all of them before uploading anything, and skips work that is already turned in.
+Without `confirm=true` the server only checks access to the assignment and the files and changes nothing. The server instructions tell the assistant to show you the check result first and to submit only after you agree. Files are passed as absolute paths, up to 20 per assignment. `links` takes https addresses, for example an unlisted YouTube video for a video defense. Classroom shows a YouTube link as a video attachment, and the tool recognizes it in any form (`youtu.be`, `watch?v=`, `shorts`), so a repeated run does not attach it twice. `submit_batch` takes a list of the same items, checks all of them before uploading anything, and skips work that is already turned in.
 
 `replace_files` removes only the exact Drive file recorded when the plan was made (its ID, size and MD5). If that file changed in the meantime, the submission stops. A new file whose name matches nothing in a turned-in work is an error in this mode; use `add_files` for it.
 
@@ -173,6 +173,7 @@ Submitting from the command line works through a plan. Describe the work in a ma
         { "title": "Lab 1", "files": ["lab1.docx", "lab1.zip"] },
         { "title": "Lab 2", "files": ["lab2.docx"], "replaceFiles": true },
         { "title": "Lab 3", "files": ["lab3-video.mp4"], "addAttachments": true },
+        { "title": "Lab 4", "links": ["https://youtu.be/VIDEO_ID"], "addAttachments": true },
         { "title": "Quiz", "files": [], "markAsDone": true }
       ]
     }
@@ -334,16 +335,16 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 
 Увійдіть у навчальний акаунт у вікні, що відкрилося, і закрийте його. Пароль вводите ви, сервер його не бачить. Далі браузер працює без вікон.
 
-`submit_assignment` має три режими:
+`submit_assignment` має чотири режими:
 
 | Режим | Що відбувається |
 | --- | --- |
-| `turn_in` | Прикріпити файли й здати |
-| `add_files` | Повернути вже здану роботу, дочепити лише відсутні файли й здати знову. Наявні вкладення не видаляються |
+| `turn_in` | Прикріпити файли й посилання та здати |
+| `add_files` | Повернути вже здану роботу, дочепити лише відсутні файли й посилання та здати знову. Наявні вкладення не видаляються |
 | `replace_files` | Замінити прикріплені файли з такою самою назвою, але іншим вмістом, і здати знову. Працює для DOCX, PDF, ZIP і PPTX |
-| `mark_done` | Позначити виконаним без файлів |
+| `mark_done` | Позначити виконаним без файлів і посилань |
 
-Без `confirm=true` сервер лише перевіряє доступ до завдання і файли, нічого не змінюючи. Асистенту в інструкціях сервера сказано спершу показати вам результат перевірки і здавати тільки після вашої згоди. Файли передаються абсолютними шляхами, до 20 на завдання. `submit_batch` приймає список таких самих завдань, перевіряє їх усі до першого завантаження і пропускає вже здані.
+Без `confirm=true` сервер лише перевіряє доступ до завдання і файли, нічого не змінюючи. Асистенту в інструкціях сервера сказано спершу показати вам результат перевірки і здавати тільки після вашої згоди. Файли передаються абсолютними шляхами, до 20 на завдання. У `links` ідуть адреси https, наприклад відео YouTube з доступом за посиланням для відеозахисту. Classroom показує посилання YouTube як відеовкладення, а утиліта впізнає його в будь-якому вигляді (`youtu.be`, `watch?v=`, `shorts`), тож повторний запуск не прикріпить його вдруге. `submit_batch` приймає список таких самих завдань, перевіряє їх усі до першого завантаження і пропускає вже здані.
 
 `replace_files` видаляє лише той файл Drive, який зафіксовано під час планування (ID, розмір і MD5). Якщо він за цей час змінився, здача зупиняється. Новий файл, назва якого не збігається з жодним вкладенням у зданій роботі, у цьому режимі вважається помилкою, для нього є `add_files`.
 
@@ -386,6 +387,7 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
         { "title": "Практична робота 1", "files": ["ПР1.docx", "ПР1.zip"] },
         { "title": "Практична робота 2", "files": ["ПР2.docx"], "replaceFiles": true },
         { "title": "Практична робота 3", "files": ["ПР3-відео.mp4"], "addAttachments": true },
+        { "title": "Практична робота 4", "links": ["https://youtu.be/VIDEO_ID"], "addAttachments": true },
         { "title": "Тест", "files": [], "markAsDone": true }
       ]
     }
