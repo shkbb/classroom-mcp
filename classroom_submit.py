@@ -87,8 +87,10 @@ def link_key(url):
 
 
 def attachment_key(attachment):
-    if "youtubeVideo" in attachment:
-        return ("youtube", attachment["youtubeVideo"].get("id"))
+    # The API uses "youTubeVideo"; accept the lowercase spelling as well.
+    for key in ("youTubeVideo", "youtubeVideo"):
+        if key in attachment:
+            return ("youtube", attachment[key].get("id"))
     if "link" in attachment:
         return link_key(attachment["link"].get("url", ""))
     return None

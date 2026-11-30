@@ -477,7 +477,7 @@ class BrowserIntegrationTests(unittest.TestCase):
 
         def submission(_item):
             # Classroom turns a YouTube link into a youtubeVideo attachment.
-            videos = [{"youtubeVideo": {"id": submit.link_key(link)[1]}} for link in server.links]
+            videos = [{"youTubeVideo": {"id": submit.link_key(link)[1]}} for link in server.links]
             return {"state": server.state, "assignmentSubmission": {"attachments": videos}}
 
         client = Mock()
@@ -546,7 +546,7 @@ class LinkTests(unittest.TestCase):
         client = submit.ClassroomClient(Mock())
         other = "https://example.com/report"
         self.item["links"] = ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", other]
-        attached = {"assignmentSubmission": {"attachments": [{"youtubeVideo": {"id": "dQw4w9WgXcQ"}},
+        attached = {"assignmentSubmission": {"attachments": [{"youTubeVideo": {"id": "dQw4w9WgXcQ"}},
                                                              {"driveFile": {"id": "f"}}]}}
         with patch.object(client, "submission", return_value=attached):
             self.assertEqual(client.missing_links(self.item), [other])
