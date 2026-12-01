@@ -96,6 +96,65 @@ def attachment_key(attachment):
     return None
 
 
+ATTACHMENT_KINDS = {"drive", "youtube", "link", "form"}
+REMOVE_BUTTON = ('button[aria-label*="Вилучити"], button[aria-label*="Видалити"], '
+                 'button[aria-label*="Remove"], button[aria-label*="Удалить"]')
+
+
+def attachment_ref(attachment):
+    """Kind, stable ID, title and URL of one submission attachment."""
+    if "driveFile" in attachment:
+        drive = attachment["driveFile"]
+        return {"kind": "drive", "id": drive.get("id"), "title": drive.get("title"), "url": drive.get("alternateLink")}
+    for key in ("youTubeVideo", "youtubeVideo"):
+        if key in attachment:
+            video = attachment[key]
+            return {"kind": "youtube", "id": video.get("id"), "title": video.get("title"),
+                    "url": video.get("alternateLink")}
+    if "link" in attachment:
+        link = attachment["link"]
+        return {"kind": "link", "id": link.get("url"), "title": link.get("title"), "url": link.get("url")}
+    if "form" in attachment:
+        form = attachment["form"]
+        return {"kind": "form", "id": form.get("formUrl"), "title": form.get("title"), "url": form.get("formUrl")}
+    return None
+
+
+def same_attachment(ref, other):
+    if ref["kind"] != other["kind"]:
+        return False
+    if ref["kind"] == "link":
+        return link_key(ref["id"]) == link_key(other["id"] or "")
+    return ref["id"] == other["id"]
+
+
+def match_attachments(submission, selectors):
+    """Resolve each selector (ID, URL or title) to exactly one attached item."""
+    refs = [ref for ref in map(attachment_ref, submission.get("assignmentSubmission", {}).get("attachments", []))
+            if ref]
+    chosen = []
+    for selector in selectors:
+        text = selector.strip()
+        tests = (lambda ref: text in {ref["id"], ref["url"]},
+                 lambda ref: text.startswith("http") and ref["kind"] in {"youtube", "link"}
+                 and link_key(text) == link_key(ref["url"] or ""),
+                 lambda ref: ref["title"] == text,
+                 lambda ref: (ref["title"] or "").casefold() == text.casefold())
+        for test in tests:
+            found = [ref for ref in refs if test(ref)]
+            if len(found) == 1:
+                break
+            if len(found) > 1:
+                raise SubmissionError(f"Під «{text}» підходить кілька вкладень; вкажіть ID або посилання.")
+        else:
+            names = "; ".join(f"{ref['title'] or ref['id']}" for ref in refs) or "вкладень немає"
+            raise SubmissionError(f"У роботі немає вкладення «{text}». Є: {names}")
+        if any(same_attachment(found[0], ref) for ref in chosen):
+            raise SubmissionError(f"Вкладення «{text}» вказано двічі.")
+        chosen.append({key: found[0][key] for key in ("kind", "id", "title")})
+    return chosen
+
+
 def validate_links(links):
     if not isinstance(links, list) or len(links) > 20:
         raise SubmissionError("Посилання передаються списком, не більше 20 на завдання.")
@@ -139,6 +198,23 @@ def load_plan(path):
         parsed = urlsplit(item["url"])
         if parsed.scheme != "https" or parsed.hostname != "classroom.google.com":
             raise SubmissionError("Посилання завдання має вести на https://classroom.google.com.")
+        special = [key for key in ("reclaimOnly", "removeAttachments") if key in item]
+        if special:
+            if (len(special) > 1 or item.get("files") or item.get("links") or item.get("markAsDone")
+                    or item.get("addAttachments") or item.get("replaceAttachments")):
+                raise SubmissionError("Скасування здачі та видалення вкладень не поєднуються з іншими режимами.")
+            if "reclaimOnly" in item and item["reclaimOnly"] is not True:
+                raise SubmissionError("reclaimOnly має бути true.")
+            if "removeAttachments" in item:
+                removals = item["removeAttachments"]
+                if (not isinstance(removals, list) or not 1 <= len(removals) <= 20
+                        or not isinstance(item.get("turnInAfter", True), bool)):
+                    raise SubmissionError("removeAttachments: від 1 до 20 вкладень, turnInAfter true або false.")
+                for ref in removals:
+                    if (not isinstance(ref, dict) or ref.get("kind") not in ATTACHMENT_KINDS
+                            or not isinstance(ref.get("id"), str) or not 1 <= len(ref["id"]) <= 2000):
+                        raise SubmissionError("Кожне вкладення для видалення має kind і id з prepare-submit.")
+            continue
         if "addAttachments" in item and (item["addAttachments"] is not True or item.get("markAsDone")
                                          or item.get("replaceAttachments")):
             raise SubmissionError("addAttachments має бути true і не поєднується з заміною чи позначенням виконаним.")
@@ -236,6 +312,11 @@ class ClassroomClient:
             raise SubmissionError("Разом з наявними вкладеннями буде більше 20 файлів.")
         return missing
 
+    def present_refs(self, item, refs):
+        attachments = self.submission(item).get("assignmentSubmission", {}).get("attachments", [])
+        current = [ref for ref in map(attachment_ref, attachments) if ref]
+        return [ref for ref in refs if any(same_attachment(ref, other) for other in current)]
+
     def missing_links(self, item):
         attachments = self.submission(item).get("assignmentSubmission", {}).get("attachments", [])
         present = {attachment_key(attachment) for attachment in attachments} - {None}
@@ -301,7 +382,8 @@ def prepare_plan(manifest_path, output, client):
             if len(submissions) != 1:
                 raise SubmissionError(f"Не вдалося визначити твою роботу для {mapping['title']}.")
             submission = submissions[0]
-            modes = [key for key in ("markAsDone", "addAttachments", "replaceFiles") if mapping.get(key) is True]
+            modes = [key for key in ("markAsDone", "addAttachments", "replaceFiles", "reclaimOnly")
+                     if mapping.get(key) is True] + (["remove"] if mapping.get("remove") else [])
             if len(modes) > 1:
                 raise SubmissionError(f"Для {mapping['title']} можна вказати лише один режим: {', '.join(modes)}.")
             files = [file_record(manifest_path.parent / name) for name in mapping.get("files", [])]
@@ -314,6 +396,11 @@ def prepare_plan(manifest_path, output, client):
                 **({"links": validate_links(list(mapping["links"]))} if mapping.get("links") else {})}
             if mapping.get("replaceFiles") is True:
                 item["replaceAttachments"] = planned_replacements(client, submission, files)
+            if mapping.get("reclaimOnly") is True:
+                item["reclaimOnly"] = True
+            if mapping.get("remove"):
+                item["removeAttachments"] = match_attachments(submission, list(mapping["remove"]))
+                item["turnInAfter"] = mapping.get("turnInAfter", True) is not False
             plan["items"].append(item)
     # Validate the complete mapping before replacing a previously usable plan.
     with tempfile.TemporaryDirectory() as scratch:
@@ -605,6 +692,45 @@ class BrowserSubmitter:
         finally:
             self.page.remove_listener("filechooser", handle_chooser)
 
+    def remove_ref(self, item, ref):
+        """Remove one attachment from the reclaimed work and confirm it through the API."""
+        if not self.client.present_refs(item, [ref]):
+            return
+        if ref["kind"] == "drive":
+            selector = f'a[href*="/d/{ref["id"]}/"]'
+        elif ref["kind"] == "youtube":
+            selector = f'a[href*="{ref["id"]}"]'
+        else:
+            parsed = urlsplit(ref["id"])
+            selector = f'a[href*="{parsed.netloc}{parsed.path}"]'
+        try:
+            scope = self.page.get_by_role("complementary")
+            link = scope.locator(selector)
+            if not link.count():
+                link = self.page.locator(selector)
+            link.first.wait_for(state="visible", timeout=30000)
+            remove = link.first.locator(f'xpath=ancestor::*[.//button[contains(@aria-label,"Вилучити") or '
+                                        f'contains(@aria-label,"Видалити") or contains(@aria-label,"Remove") or '
+                                        f'contains(@aria-label,"Удалить")]][1]').locator(REMOVE_BUTTON)
+            if remove.count() != 1:
+                raise SubmissionError(f"Не визначено однозначну кнопку вилучення для «{ref.get('title') or ref['id']}».")
+            remove.click()
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if not self.client.present_refs(item, [ref]):
+                    return
+                for role in ("dialog", "alertdialog"):
+                    for dialog in self.page.get_by_role(role).all():
+                        click_visible(dialog, "button", r"^(Вилучити|Видалити|Remove|Удалить)$")
+                time.sleep(.5)
+            raise SubmissionError(f"Classroom не підтвердив вилучення «{ref.get('title') or ref['id']}».")
+        except Exception:
+            try:
+                self.page.screenshot(path=str(state_directory() / "jobs" / "last-remove-error.png"), full_page=True)
+            except Exception:
+                pass
+            raise
+
     def add_link(self, item, url):
         """Attach one link through "Add or create" -> "Link" and confirm it through the API."""
         key = link_key(url)
@@ -665,6 +791,48 @@ class BrowserSubmitter:
         raise SubmissionError("Classroom ще не підтвердив здачу. Наступний запуск спершу перевірить стан через API.")
 
 
+def edit_submission(page, client, item, remote, result, check_only, account, report):
+    """Unsubmit a work, or remove recorded attachments from it, without touching anything else."""
+    state = remote["state"]
+    if item.get("reclaimOnly"):
+        if state != "TURNED_IN":
+            result["status"] = "ALREADY_EDITABLE"
+            return
+        open_assignment(page, item, account)
+        if check_only:
+            result["status"] = "READY"
+            return
+        report(phase="RECLAIMING")
+        BrowserSubmitter(page, client).reclaim(item)
+        result["status"] = "RECLAIMED"
+        return
+    pending = client.present_refs(item, item["removeAttachments"])
+    result["toRemove"] = [ref.get("title") or ref["id"] for ref in pending]
+    if not pending:
+        result["status"] = "ALREADY_REMOVED"
+        return
+    open_assignment(page, item, account)
+    if check_only:
+        result["status"] = "READY"
+        return
+    submitter = BrowserSubmitter(page, client)
+    if state == "TURNED_IN":
+        report(phase="RECLAIMING")
+        submitter.reclaim(item)
+    for ref in pending:
+        # A fresh page shows the sidebar of the editable work.
+        open_assignment(page, item, account)
+        report(phase="REMOVING", file=ref.get("title") or ref["id"])
+        submitter.remove_ref(item, ref)
+    if item.get("turnInAfter", True) and state == "TURNED_IN":
+        report(phase="TURNING_IN")
+        open_assignment(page, item, account)
+        submitter.turn_in(item)
+        result["status"] = "TURNED_IN"
+    else:
+        result["status"] = "REMOVED"
+
+
 def job_path(identity):
     if not re.fullmatch(r"[a-f0-9]{32}", identity):
         raise SubmissionError("Некоректний ID фонового запуску.")
@@ -687,6 +855,14 @@ def process_plan(args, client):
                 atomic_json(status_path, status)
                 remote = client.validate_target(item)
                 result = {"course": item["course"], "title": item["title"], "submissionId": item["submissionId"]}
+                if item.get("reclaimOnly") or item.get("removeAttachments"):
+                    edit_submission(page, client, item, remote, result, args.check_only, plan["account"],
+                                    lambda **changes: (status["active"].update(changes),
+                                                       atomic_json(status_path, status)))
+                    status["results"].append(result)
+                    status.pop("active", None)
+                    atomic_json(status_path, status)
+                    continue
                 pending = client.replacements(item) if item.get("replaceAttachments") else []
                 links_missing = client.missing_links(item) if item.get("links") else []
                 # addAttachments: return a turned-in work only to attach new files or links; nothing is removed.

@@ -13,9 +13,10 @@ Reading goes through the official Classroom and Drive APIs. Submitting goes thro
 | Tool | What it does |
 | --- | --- |
 | `list_courses` | Your courses with their IDs |
-| `list_assignments` | Assignments of a course with due date, your submission state and grade. Filters: `pending`, `turned_in`, `graded` |
+| `list_assignments` | Assignments of a course with due date, your submission state and grade. Filters: `pending`, `turned_in`, `graded`, and a topic |
 | `get_assignment` | Full assignment text, the teacher's attachments and your attached files |
-| `list_course_materials` | Course materials: lectures, guides, links |
+| `list_course_materials` | Course materials: lectures, guides, links. Can be filtered by topic |
+| `list_topics` | Topics of a course with the number of assignments and materials in each |
 | `list_announcements` | Latest posts in the course stream |
 | `export_course` | Downloads the whole course to a folder. Google Docs, Sheets, Slides and Drawings are saved as DOCX, XLSX, PPTX and PDF |
 | `check_browser_login` | Checks, without opening a window, that the browser profile is signed in to the right account |
@@ -25,6 +26,19 @@ Reading goes through the official Classroom and Drive APIs. Submitting goes thro
 | `submission_status` | Result of a background submission |
 | `recent_submissions` | Latest submission runs with their results |
 | `save_course_snapshot` | Saves the whole course as one JSON file: assignments with your submissions, materials, announcements |
+| `list_deadlines` | Everything not turned in yet across all courses, overdue first, then by due date |
+| `whats_new` | What changed since the previous call: new and edited assignments, moved due dates, new grades, new materials and announcements |
+| `grades_summary` | Points per course: graded work, the sum against the maximum, how many works wait for a grade |
+| `submission_history` | One work over time: when it was created and last changed, lateness, grade, rubric grades, and the changes `whats_new` recorded |
+| `download_assignment_files` | The teacher's attachments of one assignment and your own attached files, into a folder |
+| `course_info` | Section, group email and calendar ID, plus teachers, number of classmates and the Meet, Calendar and Drive folder links |
+| `unsubmit_assignment` | Unsubmits a turned-in work so it can be edited; the attachments stay |
+| `remove_attachment` | Removes the named attachments (by title, Drive ID or URL) and turns the work in again |
+| `read_private_comments` / `post_private_comment` | Private comments between you and the teacher on your work |
+| `read_stream` / `post_class_comment` | Stream posts with their class comments; a class comment under a chosen post |
+| `answer_question` | Answers a Classroom question (short answer or multiple choice) and turns it in |
+| `create_document` | Add or create → Docs, Slides, Sheets or Drawings on your work |
+| `list_invitations` / `join_course` | Pending course invitations; joining by invitation or class code |
 
 A course or assignment can be referred to by ID, by full title, or by a unique part of the title, such as "java" or "Lab 3".
 
@@ -204,13 +218,21 @@ Submitting from the command line works through a plan. Describe the work in a ma
 
 If the university blocks the announcements scope and the API returns 403, `list_announcements` reads the course stream through the browser profile. That requires signing in with `browser-login`.
 
+#### What goes through the browser, and why
+
+The Classroom API has no endpoints for comments at all, and it lets a student change only work created by the same Cloud project, which never applies to a teacher's assignment. No scope in Google Cloud changes that. So comments, question answers, documents created from the work page, unsubmitting, removing attachments, the people list, the Meet link and invitations work through the same headless browser profile as submitting. They depend on the Classroom web page and may need an update when Google changes it. Teachers and classmates are read from the People page because the API would need an extra roster scope; only the number of classmates is returned, not their names.
+
+The API does not show students the history of their own submission either. `whats_new` therefore keeps a small local journal of grade and state changes, and `submission_history` shows it.
+
+Every tool that changes something does nothing with `confirm=false` except check and describe the action. Comments and answers are posted only with the text the user wrote. Google Forms quizzes are not answered by the tool.
+
 ### Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m unittest -v
 ```
 
-The submission tests drive a real headless Chrome against a local page, so Chrome or Edge must be installed.
+The submission and browser tests drive a real headless Chrome against local pages, so Chrome or Edge must be installed.
 
 ### License
 
@@ -227,9 +249,10 @@ MCP-сервер і консольна утиліта для студентсь�
 | Інструмент | Що робить |
 | --- | --- |
 | `list_courses` | Курси акаунта з ID |
-| `list_assignments` | Завдання курсу: дедлайн, стан вашої роботи, оцінка. Фільтр `pending`, `turned_in`, `graded` |
+| `list_assignments` | Завдання курсу: дедлайн, стан вашої роботи, оцінка. Фільтр `pending`, `turned_in`, `graded` і тема |
 | `get_assignment` | Повний текст завдання, вкладення викладача і ваші прикріплені файли |
-| `list_course_materials` | Матеріали курсу: лекції, методички, посилання |
+| `list_course_materials` | Матеріали курсу: лекції, методички, посилання. Можна відібрати за темою |
+| `list_topics` | Теми курсу і скільки в кожній завдань і матеріалів |
 | `list_announcements` | Останні оголошення у стрічці курсу |
 | `export_course` | Вивантажує весь курс у папку. Google Docs, Sheets, Slides і Drawings зберігаються як DOCX, XLSX, PPTX і PDF |
 | `check_browser_login` | Перевіряє без вікон, чи браузерний профіль увійшов у потрібний акаунт |
@@ -239,6 +262,19 @@ MCP-сервер і консольна утиліта для студентсь�
 | `submission_status` | Результат фонової здачі |
 | `recent_submissions` | Останні запуски здачі та їхні результати |
 | `save_course_snapshot` | Зберігає весь курс в один JSON: завдання з вашими роботами, матеріали, оголошення |
+| `list_deadlines` | Усе нездане з усіх курсів: спершу прострочене, далі за дедлайном |
+| `whats_new` | Що змінилося з минулого виклику: нові й змінені завдання, перенесені дедлайни, нові оцінки, матеріали й оголошення |
+| `grades_summary` | Бали по курсах: оцінені роботи, сума проти максимуму, скільки робіт чекає оцінки |
+| `submission_history` | Одна робота в часі: коли створена й востаннє змінена, запізнення, оцінка, оцінки за рубрикою і зміни, які зафіксував `whats_new` |
+| `download_assignment_files` | Вкладення викладача до одного завдання і ваші прикріплені файли в одну папку |
+| `course_info` | Секція, пошта групи, ID календаря, а також викладачі, кількість одногрупників, посилання на Meet, календар і папку курсу |
+| `unsubmit_assignment` | Скасовує здачу, щоб роботу можна було змінити; вкладення лишаються |
+| `remove_attachment` | Прибирає названі вкладення (за назвою, ID на Диску або посиланням) і здає роботу знову |
+| `read_private_comments` / `post_private_comment` | Приватні коментарі між вами й викладачем до вашої роботи |
+| `read_stream` / `post_class_comment` | Дописи стрічки з коментарями курсу; коментар під вибраним дописом |
+| `answer_question` | Відповідь на питання Classroom (коротка відповідь або вибір варіанта) зі здачею |
+| `create_document` | «Додати або створити» → Документи, Презентації, Таблиці чи Малюнки у вашій роботі |
+| `list_invitations` / `join_course` | Запрошення до курсів; приєднання за запрошенням або кодом курсу |
 
 Курс і завдання можна називати за ID, за повною назвою або за унікальним шматком назви: «java», «ПР 3».
 
@@ -418,13 +454,21 @@ Claude Desktop, Cursor та інші клієнти з JSON-конфігурац
 
 Якщо університет блокує дозвіл на оголошення і API повертає 403, `list_announcements` читає стрічку курсу через браузерний профіль. Для цього потрібен вхід через `browser-login`.
 
+#### Що йде через браузер і чому
+
+У Classroom API взагалі немає методів для коментарів. Змінювати роботу студента API дозволяє лише тоді, коли завдання створив той самий Cloud-проєкт, а завдання викладача під це не підпадає ніколи. Жоден дозвіл у Google Cloud цього не змінює. Тому коментарі, відповіді на питання, створення документа зі сторінки роботи, скасування здачі, видалення вкладень, список людей, посилання на Meet і запрошення працюють через той самий прихований браузерний профіль, що й здача. Вони залежать від вебсторінки Classroom і можуть потребувати оновлення, коли Google її змінить. Викладачів і одногрупників сервер читає зі сторінки «Люди», бо через API для цього потрібен окремий дозвіл на склад курсу. Повертається лише кількість одногрупників, без імен.
+
+Історію власної роботи API студенту теж не показує. Тому `whats_new` веде невеликий локальний журнал змін оцінок і станів, а `submission_history` його показує.
+
+Кожен інструмент, що щось змінює, з `confirm=false` лише перевіряє й описує дію. Коментарі та відповіді публікуються тільки з текстом, який написав користувач. На тести Google Forms інструмент не відповідає.
+
 ### Тести
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m unittest -v
 ```
 
-Тести здачі запускають справжній Chrome без вікна на локальній сторінці, тому Chrome або Edge має бути встановлений.
+Тести здачі та браузерних функцій запускають справжній Chrome без вікна на локальних сторінках, тому Chrome або Edge має бути встановлений.
 
 ### Ліцензія
 
